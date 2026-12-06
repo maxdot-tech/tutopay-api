@@ -4284,11 +4284,13 @@ function maybeAutoResolveDispute(tx) {
   }
 }
 
-app.get("/api/transactions", requireAuth, (req, res) => {
+app.get("/api/transactions", requireAuth, async (req, res) => {
   // Refresh time-driven service-booking states before returning transaction
   // cards, so the client only sees start/delivery actions authorized by the
   // backend's canonical schedule.
-  try { if (typeof globalThis.__tpServiceRefreshStates === "function") globalThis.__tpServiceRefreshStates(); } catch (_) {}
+  let serviceReadError=false;
+  try { const e=globalThis.__tp65ClassicEngine; if(e){await e.load();e.prune();}else if(typeof globalThis.__tpServiceRefreshStates==='function')globalThis.__tpServiceRefreshStates(); }
+  catch(err){serviceReadError=true;console.error('[v068] service state refresh failed:',err.message); }
   transactions.forEach(maybeAutoResolveDispute);
   if (isAccountingRole(req.user.role)) {
     transactions.forEach((tx) => {
@@ -4306,7 +4308,9 @@ app.get("/api/transactions", requireAuth, (req, res) => {
     );
   }
 
-  res.json(view);
+  // Explicit authoritative delivery projection. Never infer payment from a UI status.
+  res.set('X-TutoPay-Service-Build','0.68');
+  res.json(view.map(t=>t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:t));
 });
 
 // Advance or update a transaction state
@@ -7581,6 +7585,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   const streams = [];
   const reviews = [];
   let loaded = false;
+  let loadingPromise = null;
+  let loadedFromDb = false;
   let dbReady = false;
 
   const MAX_ACTIVE_PER_STREAM = 3;
@@ -7739,21 +7745,28 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       [String(obj.id),kind,obj.itemCode||null,obj.providerPhone||null,obj.buyerPhone||null,JSON.stringify(obj)]);
   }
   async function load(){
-    if (loaded) return;
-    if (!dbEnabled() || !_pgPool) { loaded = true; return; }
+    // The engine is registered before Railway PostgreSQL initialization. A
+    // pre-DB memory-mode call must NOT permanently skip persisted bookings.
+    if (loaded && (!dbEnabled() || loadedFromDb)) return;
+    if (loadingPromise) return loadingPromise;
+    loadingPromise=(async()=>{
+    if (!dbEnabled() || !_pgPool) { loaded=true; return; }
     await ensureDb();
     const out = await _pgPool.query('SELECT kind,data FROM tutopay_service_booking_records ORDER BY updated_at ASC');
     for (const row of out.rows || []) {
       const obj = row.data || {};
       if (row.kind === 'availability' && obj.itemCode) availability.set(String(obj.itemCode),obj);
-      if (row.kind === 'booking' && obj.id) bookings.push(obj);
-      if (row.kind === 'stream' && obj.id) streams.push(obj);
-      if (row.kind === 'review' && obj.id) reviews.push(obj);
+      if (row.kind === 'booking' && obj.id && !bookings.some(b=>String(b.id)===String(obj.id))) bookings.push(obj);
+      if (row.kind === 'stream' && obj.id && !streams.some(b=>String(b.id)===String(obj.id))) streams.push(obj);
+      if (row.kind === 'review' && obj.id && !reviews.some(b=>String(b.id)===String(obj.id))) reviews.push(obj);
     }
     // Backfill a review record for any genuine reliability suspension that
     // existed before the review-governance module was introduced.
     for(const stream of streams){if(stream&&stream.suspended)ensureServiceProviderReview(stream,null,'migration_existing_suspension');}
+    loadedFromDb = true;
     loaded = true;
+    })();
+    try{await loadingPromise;}finally{loadingPromise=null;}
   }
 
   function defaultStreamId(phone){ return `stream:self:${String(phone||'').replace(/[^0-9A-Za-z_-]/g,'')}`; }
@@ -8031,9 +8044,10 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       if(normalized && normalized!==b[field]){b[field]=normalized;changed=true;}
     }
     if(b.status==='confirmed'){b.status='agreement_ready';changed=true;}
-    if(b.status==='completed'){
+    if(b.status==='completed'&&!b.settledAt){
       const tx=txFor(b);
-      b.status=tx&&['completed','released'].includes(lower(tx.status))?'completed':'provider_delivered';
+      b.status=tx&&['completed','released','settled'].includes(lower(tx.status))?'completed':'provider_delivered';
+      if(b.status==='completed')b.settledAt=tx.completedAt||b.updatedAt||nowIso();
       b.providerDeliveredAt=b.providerDeliveredAt||b.serviceCompletedAt||b.updatedAt||nowIso();
       changed=true;
     }
@@ -8074,6 +8088,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     return null;
   }
   function prune(){
+    if(dbEnabled()&&!loadedFromDb)return;
     if(typeof globalThis.__tp65Reconcile==='function')globalThis.__tp65Reconcile(bookings);
     const now=Date.now();
     for(const b of bookings){
@@ -8102,7 +8117,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       }
       {
         const currentStartState=lower(b.status);
-        if(['booked','awaiting_client_start','awaiting_provider_start'].includes(currentStartState)&&!b.actualStartedAt){
+        if(['booked','awaiting_client_start','awaiting_provider_start'].includes(currentStartState)&&!b.actualStartedAt&&tx&&lower(tx.paymentStatus)==='paid'&&!b.servicePaymentReviewRequired&&!b.paymentVerificationRequired&&!b.disputeActive&&!tx.disputeActive&&!['disputed','cancelled','canceled','refunded','partially_refunded','completed','released','settled','failed'].includes(lower(tx.status))){
           const scheduledMs=serviceDateMs(b.proposedStartAt||b.neededAt||'');
           const deadlineMs=startWindowDeadlineMs(b);
           if(!b.startGraceEndsAt&&Number.isFinite(deadlineMs))b.startGraceEndsAt=iso(deadlineMs);
@@ -8160,7 +8175,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       reliabilityPoints:rel.points,reliabilityStars:rel.stars,reliabilityProvisional:rel.provisional,completedServices:rel.completedBookings,updatedAt:rec.updatedAt||null};
   }
   globalThis.__tpServiceAvailabilityForItem=snapshot;
-  globalThis.__tp65ClassicEngine={bookings,load,persist,prune,syncTx,itemByCode,selectStreamForBooking,eligibleStreams,streamCanTake,serviceHours,snapshot,isService,bookingStartMs,bookingEndMs,activeSlotReservation,slotBlockingStatuses,dateMs:serviceDateMs,usesMinutes:true,isLoaded:()=>loaded};
+  globalThis.__tp65ClassicEngine={bookings,load,persist,prune,syncTx,itemByCode,selectStreamForBooking,eligibleStreams,streamCanTake,serviceHours,snapshot,isService,bookingStartMs,bookingEndMs,activeSlotReservation,slotBlockingStatuses,dateMs:serviceDateMs,usesMinutes:true,isLoaded:()=>loaded&&(!dbEnabled()||loadedFromDb)};
   globalThis.__tpServiceRefreshStates=()=>{prune();};
   globalThis.__tpServiceMarkReleased=(tx,at)=>{const b=bookings.find(x=>String(x.id)===String(tx&&tx.serviceBookingId||''));if(!b)return; b.status='completed';b.settledAt=at||nowIso();b.updatedAt=b.settledAt;bookingHistory(b).push({at:b.updatedAt,actor:'system',action:'buyer_release_confirmed'});tx.serviceFulfilmentStatus='completed';tx.serviceSettledAt=b.settledAt;persist('booking',b).catch(()=>{});};
   globalThis.__tpServicePaymentGate=(tx)=>{if(!tx||!tx.serviceBookingId)return{ok:true};prune();if(String(tx.paymentStatus||'').toLowerCase()==='paid')return{ok:true};const b=bookings.find(x=>String(x.id)===String(tx.serviceBookingId));if(!b)return{ok:false,error:'The service agreement linked to this payment could not be found.'};if(lower(b.status)!=='payment_pending'||String(b.transactionId||'')!==String(tx.id))return{ok:false,error:'This protected-payment window is no longer active. Reopen the agreed service request and start payment again.'};if(b.paymentDueAt&&Date.parse(b.paymentDueAt)<=Date.now())return{ok:false,error:'The protected-payment window expired. Reopen the agreed service request and start payment again.'};return{ok:true,paymentDueAt:b.paymentDueAt||null};};
@@ -8261,7 +8276,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     } else return res.status(409).json({error:'No buyer response is required for this booking.'});b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'buyer',action});const tx=syncTx(b);await persist('booking',b);res.json({ok:true,booking:b,transaction:tx||null,availability:snapshot(itemByCode(b.itemCode))});});
 
   app.post('/api/services/bookings/:id/status',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(!b)return res.status(404).json({error:'Booking not found.'});const action=lower(req.body&&req.body.action||req.body&&req.body.status),isBuyer=tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role==='buyer',isProvider=tpRequestPhoneMatches(req.user.phone,b.providerPhone)&&req.user.role==='seller',isAdmin=req.user.role==='admin';const st=lower(b.status),tx=txFor(b);if(b.disputeActive||tx&&(tx.disputeActive||lower(tx.status)==='disputed'))return res.status(409).json({error:'Service actions are paused while the issue is under review.'});
-    if(['client_ready','provider_start','provider_delivered','client_completed'].includes(action)&&(!tx||lower(tx.paymentStatus)!=='paid'||b.servicePaymentReviewRequired||b.paymentVerificationRequired||['cancelled','canceled','refunded','partially_refunded','completed','released','settled','failed'].includes(lower(tx.status))))return res.status(409).json({error:'A verified, active protected payment is required for service delivery.'});
+    if(['client_ready','provider_start','provider_delivered','client_completed'].includes(action)&&(!tx||lower(tx.paymentStatus)!=='paid'||b.servicePaymentReviewRequired||b.paymentVerificationRequired||['cancelled','canceled','refunded','partially_refunded','completed','released','settled','failed'].includes(lower(tx.status))||!globalThis.__tp68DeliveryView(tx).verified))return res.status(409).json({error:'A verified, active protected payment is required for service delivery.'});
     if(action==='client_ready'){
       if(!isBuyer&&!isAdmin)return res.status(403).json({error:'Only the client can confirm readiness.'});if(st!=='awaiting_client_start')return res.status(409).json({error:st==='booked'?'The agreed service start time has not arrived yet.':st==='start_window_expired'?'The agreed start window expired. Reschedule or cancel/request resolution.':'This booking is not awaiting client readiness.'});const scheduled=serviceDateMs(b.proposedStartAt||b.neededAt||'');if(!Number.isFinite(scheduled)||Date.now()+5000<scheduled)return res.status(409).json({error:'The agreed service start time has not arrived yet.'});const startDeadline=startWindowDeadlineMs(b);if(Number.isFinite(startDeadline)&&Date.now()>startDeadline)return res.status(409).json({error:'The agreed start window expired. Reschedule or cancel/request resolution.'});b.startGraceEndsAt=Number.isFinite(startDeadline)?iso(startDeadline):b.startGraceEndsAt;b.clientReadyAt=nowIso();b.providerStartDeadline=Number.isFinite(startDeadline)?iso(startDeadline):null;b.status='awaiting_provider_start';bookingHistory(b).push({at:b.clientReadyAt,actor:'buyer',action:'client_ready',sharedStartDeadline:b.providerStartDeadline});
     } else if(action==='provider_start'){
@@ -10762,7 +10777,8 @@ app.post("/api/admin/staff-accounts", requireAuth, (req, res) => {
 
 // Run DB init in background. In strict/production mode, exit if Postgres never becomes ready.
 dbInit()
-  .then((ok) => {
+  .then(async (ok) => {
+    if(dbEnabled()&&globalThis.__tp65ClassicEngine)await globalThis.__tp65ClassicEngine.load();
     dbReady = dbEnabled() || !STRICT_DB_MODE;
     console.log(`[DB] Ready. enabled=${dbEnabled()} strict=${STRICT_DB_MODE} mode=${dbEnabled() ? 'postgres+memory-cache' : 'memory-only'}`);
     if (STRICT_DB_MODE && !dbEnabled()) {
@@ -14644,7 +14660,7 @@ try {
     if(b.servicePaymentReviewRequired||['payment_window_expired','rescheduled','payment_review','reschedule_required_payment'].includes(String(b.status||'').toLowerCase()))return res.status(409).json({error:'This reservation was released or requires payment review.'});
     if(!tx)return res.status(404).json({error:'Protected service transaction not found.'});
     if(req.body?.transactionId&&String(req.body.transactionId)!==String(tx.id))return res.status(409).json({error:'This is not the active transaction for this booking.'});
-    return res.json({ok:true,paid:String(tx.paymentStatus||'').toLowerCase()==='paid',transaction:tx,booking:{...b,serviceBookingId:b.id,workflowStatus:b.status,serviceWorkflowStatus:b.status}});
+    return res.json({ok:true,paid:String(tx.paymentStatus||'').toLowerCase()==='paid',transaction:{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)},booking:{...b,serviceBookingId:b.id,workflowStatus:b.status,serviceWorkflowStatus:b.status}});
   });
 
   console.log('[TutoPay] v0.59 Service Protected Payment addon loaded');
@@ -15460,7 +15476,13 @@ try {
       else syncRows(b);for(const t of linked)if(!paid(t)&&!outstanding(t)&&lower(t.status)==='pending_payment'){t.status='cancelled';t.serviceFulfilmentStatus='payment_window_expired';t.updatedAt=iso(Date.now());saveT(t).catch(logError);}return;
     }
     if(['reschedule_required_payment','payment_expired'].includes(s)){if(linked.some(t=>paid(t)||outstanding(t))){b.servicePaymentReviewRequired=true;stateFields(b,'payment_review');update(b);}else expire(b,linked,deadline(b,null));return;}
-    if(!['agreement_ready','payment_pending','payment_review'].includes(s)){if(engine()?.bookings.includes(b)&&['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider','completed','case_resolved'].includes(s))syncRows(b);return;}
+    if(!['agreement_ready','payment_pending','payment_review'].includes(s)){
+      if(engine()?.bookings.includes(b)&&['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider','completed','case_resolved'].includes(s)){
+        const t=linked.find(t=>String(t.id)===String(b.transactionId||''));
+        if(t&&lower(t.paymentStatus)==='paid'&&!closed(t)&&!b.servicePaymentReviewRequired&&!t.disputeActive&&lower(t.status)!=='disputed'&&all.filter(x=>paid(x)||outstanding(x)).length===1&&b.paymentVerificationRequired){b.paymentVerificationRequired=false;history(b,'confirmed_payment_verification_cleared');engine().syncTx(b);update(b);}
+        syncRows(b);
+      }return;
+    }
     if(linked.some(t=>closed(t)&&(paid(t)||outstanding(t)))){if(!b.servicePaymentReviewRequired){b.servicePaymentReviewRequired=true;history(b,'late_payment_requires_review');update(b);}return;}
     let active=linked.filter(t=>!closed(t));let confirmed=active.filter(paid), uncertain=active.filter(outstanding);
     if(active.length>1&&confirmed.length+uncertain.length===1){const keep=confirmed[0]||uncertain[0];for(const t of active)if(t!==keep)cancelUnsubmitted(t);active=[keep];}
@@ -15614,3 +15636,27 @@ try {
 
 // v0.67 service delivery lifecycle (Classic engine retained)
 app.get('/api/tp67/service-health',(req,res)=>res.json({ok:!!globalThis.__tp65ClassicEngine,version:'0.67',schedulingVersion:'0.66',completionThreshold:0.70}));
+
+// v0.68: delivery view derived exclusively from the Classic booking, with a visible blocker.
+globalThis.__tp68DeliveryView=(t,readError=false)=>{
+  const low=v=>String(v||'').toLowerCase();
+  const e=globalThis.__tp65ClassicEngine, now=Date.now();
+  const b=e?.bookings.find(x=>String(x.id)===String(t.serviceBookingId));
+  const st=low(t.status), pay=low(t.paymentStatus);
+  const result={version:'0.68',serverNow:new Date(now).toISOString(),state:b?low(b.status):low(t.serviceFulfilmentStatus),bookingId:t.serviceBookingId,blockedReason:null,verified:false};
+  if(readError||!e?.isLoaded()||!b){result.blockedReason='Service schedule could not be verified. Refresh or contact support; do not pay again.';return result;}
+  if(String(b.transactionId||'')!==String(t.id)||!tpRequestPhoneMatches(b.buyerPhone,t.fromPhone)||!tpRequestPhoneMatches(b.providerPhone,t.toPhone)){result.blockedReason='Service booking and payment link do not match. Contact support.';return result;}
+  Object.assign(result,{startAt:b.proposedStartAt||b.neededAt||null,graceEndsAt:b.startGraceEndsAt||null,providerStartDeadline:b.providerStartDeadline||null,startedAt:b.actualStartedAt||null,completionEligibleAt:b.completionEligibleAt||null,expectedCompletionAt:b.expectedCompletionAt||null,providerDeliveredAt:b.providerDeliveredAt||null,buyerReviewDueAt:b.buyerReviewDueAt||null,clientRatingSubmittedAt:b.clientRatingSubmittedAt||null,proposedRescheduleAt:b.proposedRescheduleAt||null});
+  if(pay!=='paid')return result;
+  const matches=transactions.filter(x=>String(x.serviceBookingId||x.requestedServiceBookingId||'')===String(b.id));
+  const financial=matches.filter(x=>low(x.paymentStatus)==='paid'||x.paidAt||(!['failed','unpaid'].includes(low(x.paymentStatus))&&(x.serviceCollectionInFlight||x.paymentRef||['pending','processing','initiated','unknown'].includes(low(x.paymentStatus)))));
+  if(financial.length!==1||financial[0]!==t||String(b.itemCode)!==String(t.itemCode)||!(Number(b.agreedPrice)>0)||Math.abs(Number(b.agreedPrice)-Number(t.amount))>=0.009){result.blockedReason='Payment and accepted service terms need review. Do not pay again.';return result;}
+  if(t.disputeActive||b.disputeActive||st==='disputed'){result.blockedReason='Service actions paused while a dispute is open.';return result;}
+  if(['completed','released','settled','refunded','partially_refunded','cancelled','canceled','failed'].includes(st))return result;
+  if(b.servicePaymentReviewRequired||b.paymentVerificationRequired||t.servicePaymentReviewRequired||t.servicePaymentVerificationRequired){result.blockedReason='Payment requires verification or review. Do not pay again.';return result;}
+  if(['payment_window_expired','reschedule_required_payment','payment_superseded','payment_review','rescheduled'].includes(result.state)){result.blockedReason='This payment needs review before service can start.';return result;}
+  if(!['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider'].includes(result.state)){result.blockedReason='Payment is recorded but the booking has not entered delivery. Contact support with this transaction ID.';return result;}
+  if(['booked','awaiting_client_start'].includes(result.state)&&!Number.isFinite(e.dateMs(result.startAt))){result.blockedReason='Agreed start time is missing or invalid. Contact support.';return result;}
+  result.verified=true;return result;
+};
+app.get('/api/tp68/service-health',(req,res)=>res.json({ok:!!globalThis.__tp65ClassicEngine,version:'0.68',schedulingVersion:'0.66',completionThreshold:0.70}));
