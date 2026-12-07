@@ -3413,7 +3413,7 @@ function tpRequestArchiveCheck(rq) {
   if (activeTx) return { ok:false, reason:'This request is still linked to an active transaction.' };
   const st = String(rq.status || '').toLowerCase();
   const wf = String(rq.serviceWorkflowStatus || '').toLowerCase();
-  const activeService = new Set(['pending_provider','awaiting_buyer','agreement_ready','payment_pending','booked','awaiting_client_start','awaiting_provider_start','start_window_expired','reschedule_pending_client','reschedule_pending_provider','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release','provider_defaulted']);
+  const activeService = new Set(['pending_provider','awaiting_buyer','agreement_ready','payment_pending','booked','awaiting_client_start','awaiting_provider_start','start_window_expired','reschedule_pending_client','reschedule_pending_provider','in_progress','completion_overdue','service_stale','service_resolution_review','provider_delivered','awaiting_rating','ready_for_release','provider_defaulted']);
   if (activeService.has(wf)) return { ok:false, reason:'This service request is still active. Resolve, cancel or complete it before archiving.' };
   if (st === 'open' || st === 'pending') return { ok:false, reason:'This request is still awaiting action.' };
   return { ok:true };
@@ -4164,6 +4164,7 @@ app.post("/api/transactions/:id/payout", requireAuth, payoutLimiter, idempotency
     return res.status(403).json({ error: "Payout execution is restricted to the Finance action queue." });
   }
 
+  if (tx.serviceBookingId&&(tx.serviceOverrun70?.settlementReviewRequired||globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId))?.overrun70?.settlementReviewRequired))return res.status(409).json({error:'Adjusted service payout requires reconciled split settlement; routine payout disabled.'});
   if (tx.status !== "completed") {
     return res.status(400).json({ error: "Transaction must be completed before payout" });
   }
@@ -4280,6 +4281,10 @@ app.get("/api/transactions/:id/payout-status", requireAuth, async (req, res) => 
 // Auto-resolve certain dispute states (e.g. auto-refund after 72h)
 function maybeAutoResolveDispute(tx) {
   if (!tx.disputeActive || !tx.dispute) return;
+  // Silence after commencement is not evidence of non-delivery.
+  if(tx.serviceBookingId&&(tx.serviceStartedAt||globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId))?.actualStartedAt)&&tx.dispute.type==='escrow_refund'&&tx.dispute.autoRefundAfter){
+    tx.dispute.autoRefundAfter=null;tx.dispute.status='pending_admin_review';if(dbEnabled())dbUpsertTransaction(tx).catch(()=>{});return;
+  }
 
   if (
     tx.dispute.type === "escrow_refund" &&
@@ -4439,6 +4444,8 @@ break;
     }
 
     case "buyer_confirm_received": {
+      const adjustedBooking=tx.serviceBookingId&&globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId));
+      if(tx.serviceBookingId&&(adjustedBooking?.overrun70?.settlementReviewRequired||tx.serviceOverrun70?.settlementReviewRequired))return res.status(409).json({error:'Adjusted service settlement requires staff review; ordinary full-value release is disabled.'});
       const serviceReleaseReady = !!tx.serviceBookingId &&
         String(tx.serviceFulfilmentStatus || "").toLowerCase() === "ready_for_release" &&
         tx.status === "delivered" && tx.paymentStatus === "paid" && !tx.disputeActive && !tx.servicePaymentReviewRequired && !tx.servicePaymentVerificationRequired &&
@@ -4653,7 +4660,9 @@ app.post("/api/transactions/:id/dispute/decision", requireAuth, (req, res) => {
     decidedAt: now,
   };
 
-  if (decision === "agree") {
+  if (decision === "agree"&&(tx.serviceOverrun70?.settlementReviewRequired||globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId))?.overrun70?.settlementReviewRequired)) {
+    tx.dispute.status='pending_admin_review';tx.dispute.autoRefundAfter=null;tx.dispute.reasonText=String(tx.dispute.reasonText||'')+' · Provider agrees to refund; adjusted service requires reconciliation and separate settlement.';
+  } else if (decision === "agree") {
     tx.dispute.status = "seller_agreed_refund";
     tx.dispute.resolvedAt = now;
     tx.disputeActive = false;
@@ -7888,12 +7897,12 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   const slotBlockingStatuses=new Set(['agreement_ready','payment_pending','booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release']);
   const committedStatuses=new Set(['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release']);
   function bookingStartMs(b){
-    if(lower(b.status)==='in_progress' && b.actualStartedAt) return Date.parse(b.actualStartedAt);
+    if(['in_progress','completion_overdue'].includes(lower(b.status)) && b.actualStartedAt) return Date.parse(b.actualStartedAt);
     return serviceDateMs(b.proposedStartAt||b.neededAt||'');
   }
   function bookingDurationMinutes(b){const direct=Number(b&&b.durationMinutes);if(Number.isFinite(direct)&&direct>=15)return Math.max(15,Math.min(43200,Math.round(direct)));const hours=Number(b&&b.durationHours);return Number.isFinite(hours)&&hours>0?Math.max(15,Math.min(43200,Math.round(hours*60))):60;}
   function bookingDurationMs(b){return bookingDurationMinutes(b)*60000;}
-  function completionGraceMs(b){return clamp(bookingDurationMs(b)*.20,SERVICE_COMPLETION_GRACE_MIN_MS,SERVICE_COMPLETION_GRACE_MAX_MS);}
+  function completionGraceMs(b){return Math.round(bookingDurationMs(b)*.30);}
   function requestedBookingDurationMinutes(b){
     const direct=Number(b&&b.requestedDurationMinutes);
     if(Number.isFinite(direct)&&direct>=15)return Math.max(15,Math.min(43200,Math.round(direct)));
@@ -7927,13 +7936,10 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(['provider_delivered','awaiting_rating','ready_for_release','completed'].includes(st) && b.providerDeliveredAt){
       return Date.parse(b.providerDeliveredAt) + turnaround;
     }
-    if(['in_progress','completion_overdue'].includes(st) && b.expectedCompletionAt){
-      // An active/overdue service continues to occupy its stream until delivery is
-      // confirmed. The user-facing timer is bounded separately; capacity is not freed
-      // merely because the original estimate passed.
-      return Math.max(Date.parse(b.expectedCompletionAt), Date.now()+15*60000) + turnaround;
+    if(['in_progress','completion_overdue'].includes(st) && b.actualStartedAt){
+      const hard=Date.parse(b.overrun70?.hardAt||'');return (Number.isFinite(hard)?hard:Date.parse(b.actualStartedAt)+bookingDurationMs(b)+completionGraceMs(b))+turnaround;
     }
-    return start + bookingDurationMs(b) + turnaround;
+    return start + bookingDurationMs(b) + completionGraceMs(b) + turnaround;
   }
   function overlaps(aStart,aEnd,bStart,bEnd){return Number.isFinite(aStart)&&Number.isFinite(aEnd)&&Number.isFinite(bStart)&&Number.isFinite(bEnd)&&aStart<bEnd&&bStart<aEnd;}
   function activeSlotReservation(b){
@@ -7944,7 +7950,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   function streamOverlapCount(streamId,startAt,durationMinutes,turnaroundMinutes,ignoreBookingId){
     const start=serviceDateMs(startAt||''); if(!Number.isFinite(start)) return 999;
     const mins=Math.max(15,Math.min(43200,Math.round(Number(durationMinutes||60))));
-    const end=start+mins*60000+Math.max(0,Number(turnaroundMinutes||0))*60000;
+    const end=start+Math.round(mins*60000*1.30)+Math.max(0,Number(turnaroundMinutes||0))*60000;
     return bookings.filter(b=>String(b.streamId||'')===String(streamId||'')&&String(b.id)!==String(ignoreBookingId||'')&&slotBlockingStatuses.has(lower(b.status))&&activeSlotReservation(b)&&overlaps(start,end,bookingStartMs(b),bookingEndMs(b))).length;
   }
   function streamCanTake(s,startAt,durationMinutes,turnaroundMinutes,ignoreBookingId){
@@ -8046,7 +8052,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     tx.serviceClientReadyAt=b.clientReadyAt||null;tx.serviceStartGraceEndsAt=b.startGraceEndsAt||null;tx.serviceStartWindowExpiredAt=b.startWindowExpiredAt||null;tx.serviceStartExpiryReason=b.startExpiryReason||null;tx.serviceBuyerRescheduleRequestedAt=b.buyerRescheduleRequestedAt||null;tx.serviceProposedRescheduleAt=b.proposedRescheduleAt||null;tx.serviceRescheduleProposedBy=b.rescheduleProposedBy||null;tx.serviceProviderStartDeadline=b.providerStartDeadline||null;tx.serviceStartedAt=b.actualStartedAt||null;
     tx.serviceExpectedCompletionAt=b.expectedCompletionAt||null;tx.serviceCompletionEligibleAt=b.completionEligibleAt||null;tx.serviceCompletionGraceEndsAt=b.completionGraceEndsAt||null;tx.serviceCompletionOverdueAt=b.completionOverdueAt||null;tx.serviceProviderDeliveredAt=b.providerDeliveredAt||null;tx.serviceFulfilmentPin=normalizeLocationPin(b.fulfilmentPin,'agreement_pin');
     tx.serviceBuyerReviewDueAt=b.buyerReviewDueAt||null;tx.serviceClientCompletedAt=b.clientCompletedAt||null;tx.serviceClientRatingSubmittedAt=b.clientRatingSubmittedAt||null;
-    tx.serviceProviderDefaultedAt=b.providerDefaultedAt||null;tx.updatedAt=b.updatedAt||nowIso();
+    tx.serviceOverrun70=b.overrun70?JSON.parse(JSON.stringify(b.overrun70)):null;tx.serviceProviderDefaultedAt=b.providerDefaultedAt||null;tx.updatedAt=b.updatedAt||nowIso();
     if(dbEnabled())dbUpsertTransaction(tx).catch(()=>{});return tx;
   }
 
@@ -8102,6 +8108,175 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(['cancelled','canceled'].includes(ts))return 'cancelled';
     return null;
   }
+  // v0.70: bounded delivery, immutable original agreement, negotiated extensions.
+  const OV70_HOUR=3600000, OV70_STALE=72*OV70_HOUR;
+  const ov71SandboxEnabled=()=>PAYMENTS_MODE==='mtn_sandbox'&&/^https:\/\/sandbox\.momodeveloper\.mtn\.com\/?$/i.test(String(process.env.MOMO_BASE_URL||''))&&!!dbEnabled();
+  const ov71SandboxFor=tx=>ov71SandboxEnabled()&&lower(tx?.paymentProvider)==='mtn_momo';
+  const ov71DemoFor=tx=>PAYMENTS_MODE==='demo'&&lower(tx?.paymentProvider)==='demo';
+  const ov71Busy=new Set();
+  const ov71CheckTimes=new Map();
+  function ov71Summary(o){
+    const rows=[...(o.extensions||[]),...(o.pending?[o.pending]:[])];
+    const confirmed=rows.filter(q=>q.collection?.status==='successful');
+    const collected=ov70Money(confirmed.reduce((n,q)=>n+Number(q.collection.amount||0),0));
+    const simulated=ov70Money(rows.filter(q=>q.status==='approved'&&q.simulatedCollection).reduce((n,q)=>n+Number(q.charge||0),0));
+    return {originalPrice:o.originalPrice,sandboxCollected:collected,demoCollected:simulated,unappliedSandbox:ov70Money(confirmed.filter(q=>q.status!=='approved').reduce((n,q)=>n+Number(q.collection.amount||0),0)),credit:o.discount,proposedProviderGross:ov70Money(o.originalPrice+o.extraCharge-o.discount),unverified:rows.some(q=>['pending','unknown','mismatch'].includes(q.collection?.status)),collections:rows.filter(q=>q.collection).map(q=>({proposalId:q.id,...q.collection,extensionStatus:q.status}))};
+  }
+  const ov70Active=['in_progress','completion_overdue','service_stale'];
+  const ov70Closed=['cancelled','canceled','refunded','partially_refunded','completed','released','settled','failed','refund_authorized','disputed'];
+  const ov70Money=n=>Math.round((Number(n)+Number.EPSILON)*100)/100;
+  function ov70Paid(b,tx){return !!(tx&&lower(tx.paymentStatus)==='paid'&&!ov70Closed.includes(lower(tx.status))&&!tx.disputeActive&&!b.disputeActive&&!b.paymentVerificationRequired&&!b.servicePaymentReviewRequired&&!tx.servicePaymentReviewRequired&&!tx.servicePaymentVerificationRequired&&String(b.transactionId)===String(tx.id)&&tpRequestPhoneMatches(b.buyerPhone,tx.fromPhone)&&tpRequestPhoneMatches(b.providerPhone,tx.toPhone)&&String(b.itemCode)===String(tx.itemCode)&&Number(b.agreedPrice)>0&&Math.abs(Number(b.agreedPrice)-Number(tx.amount))<.009&&transactions.filter(t=>String(t.serviceBookingId||t.requestedServiceBookingId||'')===String(b.id)&&(lower(t.paymentStatus)==='paid'||t.paidAt||(!['failed','unpaid'].includes(lower(t.paymentStatus))&&(t.serviceCollectionInFlight||t.paymentRef||['pending','processing','initiated','unknown'].includes(lower(t.paymentStatus)))))).length===1);}
+  function ov70Event(b,action,at=Date.now(),extra={}){bookingHistory(b).push({at:iso(at),actor:'system',action,...extra});b.updatedAt=nowIso();}
+  function ov70Notice(b,key,title,message,at=Date.now()){
+    const o=b.overrun70;if(!o)return;o.notices=o.notices||[];
+    if(!o.notices.some(n=>n.key===key))o.notices.push({key,title,message,at:iso(at)});
+  }
+  function ov70Init(b,now,legacy=false){
+    const start=Date.parse(b.actualStartedAt||'');if(!Number.isFinite(start))return null;
+    const duration=bookingDurationMs(b),estimate=start+duration,hard=estimate+Math.round(duration*.30);
+    const o=b.overrun70={version:1,originalDurationMs:duration,originalPrice:ov70Money(b.agreedPrice),initialEstimateAt:iso(estimate),hardAt:iso(hard),segmentStartAt:iso(start),elapsedBeforeMs:0,extensions:[],notices:[],cycle:0,staleAt:null,resolveBy:null,pending:null,discount:0,extraCharge:0};
+    b.expectedCompletionAt=iso(estimate);b.completionEligibleAt=iso(start+Math.round(duration*.70));b.completionGraceEndsAt=iso(hard);
+    if(legacy&&now>=hard)o.legacyMigrationAt=iso(now);
+    ov70Event(b,'overrun_policy_initialized',now,{legacy});return o;
+  }
+  function ov70Elapsed(o,now){const start=Date.parse(o.segmentStartAt),end=Date.parse(o.hardAt);return Math.max(0,Number(o.elapsedBeforeMs)||0)+Math.max(0,Math.min(now,end)-start);}
+  function ov70Refer(b,tx,reason,now=Date.now()){
+    const o=b.overrun70;if(!o||tx.disputeActive)return;
+    if(o.pending){o.pending.status='closed_for_review';o.extensions.push(o.pending);o.pending=null;}
+    o.reviewReason=reason;o.reviewAt=iso(now);o.reviewDueAt=iso(now+24*OV70_HOUR);b.status='service_resolution_review';
+    // Existing Issues Desk can discover report_admin cases. Never invoke its auto-refund branch.
+    tx.dispute={id:uuid(),type:'report_admin',openedBy:'system',reasonCode:reason,reasonText:`Service review required. Original K${o.originalPrice.toFixed(2)}; additional authorized K${o.extraCharge.toFixed(2)}; agreed discount K${o.discount.toFixed(2)}. Confirm evidence and partner settlement/refund instructions; do not assume non-delivery.`,status:'pending_admin_review',openedAt:iso(now),sellerDecision:null,autoRefundAfter:null,previousTxStatus:tx.status};
+    tx.disputeActive=true;tx.status='disputed';
+    ov70Notice(b,`review:${o.cycle}`,'Service referred for review','The protected payment requires staff review. No automatic refund or release has been executed.',now);
+    ov70Event(b,'service_resolution_referred',now,{reason});
+  }
+  function ov70Tick(b,tx,now){
+    if(ov71Busy.has(b.id)||!ov70Active.includes(lower(b.status))||!ov70Paid(b,tx)||!Number.isFinite(Date.parse(b.actualStartedAt||'')))return false;
+    let changed=false;let o=b.overrun70;
+    if(!o){o=ov70Init(b,now,true);changed=true;}
+    const hard=Date.parse(o.hardAt),estimate=Date.parse(o.initialEstimateAt),cycle=o.cycle;
+    if(!Number.isFinite(hard)||!Number.isFinite(estimate))return changed;
+    if(o.pending&&now>=Date.parse(o.pending.expiresAt)){
+      if(o.pending.collection&&['pending','unknown','mismatch','successful'].includes(o.pending.collection.status)){ov70Refer(b,tx,'extension_collection_expired_needs_review',now);return true;}
+      o.pending.status='expired';o.extensions.push(o.pending);o.pending=null;ov70Event(b,'service_extension_expired',now);changed=true;
+    }
+    if(cycle===0&&now>=estimate&&!o.graceNotifiedAt){
+      o.graceNotifiedAt=iso(estimate);ov70Notice(b,'grace','Service estimate exceeded','The 30% free grace period has started. Complete or arrange an extension.',estimate);ov70Event(b,'service_grace_started',estimate);changed=true;
+    }
+    if(now<hard){if(cycle===0&&now>=estimate&&b.status!=='completion_overdue'){b.status='completion_overdue';changed=true;}return changed;}
+    if(!o.staleAt){const stale=o.legacyMigrationAt?Date.parse(o.legacyMigrationAt):hard;o.staleAt=iso(stale);o.resolveBy=iso(stale+OV70_STALE);o.frozenElapsedMs=ov70Elapsed(o,hard);b.status='service_stale';b.completionOverdueAt=b.completionOverdueAt||iso(hard);ov70Notice(b,`stale:${cycle}`,'Service timer stopped','Complete, agree an extension, or raise an issue. Unresolved payments will be referred for review after 72 hours.',stale);ov70Event(b,'service_timer_frozen',stale);changed=true;}
+    const stale=Date.parse(o.staleAt),due=Date.parse(o.resolveBy);
+    for(const hr of [24,48,70])if(now>=stale+hr*OV70_HOUR&&now<due&&!(o.notices||[]).some(n=>n.key===`reminder:${cycle}:${hr}`)){ov70Notice(b,`reminder:${cycle}:${hr}`,'Stale service reminder',`${72-hr} hours remain before staff resolution review.`,stale+hr*OV70_HOUR);changed=true;}
+    if(now>=due){ov70Refer(b,tx,'service_stale_72h',now);changed=true;}
+    if(changed)b.updatedAt=nowIso();return changed;
+  }
+  function ov70Capacity(b,from,to){
+    const stream=streamById(b.streamId);if(!stream||stream.active===false||stream.suspended)return false;
+    const cap=Math.max(1,Math.min(20,Number(stream.concurrentCapacity||1)));
+    const end=to+Math.max(0,Number(b.turnaroundMinutes||0))*60000;
+    const intervals=bookings.filter(x=>x!==b&&String(x.streamId)===String(b.streamId)&&slotBlockingStatuses.has(lower(x.status))&&activeSlotReservation(x)).map(x=>[bookingStartMs(x),bookingEndMs(x)]).filter(([a,z])=>overlaps(from,end,a,z));
+    // Peak concurrent overlap rather than counting disjoint future reservations.
+    const times=[from,...intervals.map(([a])=>Math.max(a,from))];return times.every(t=>intervals.filter(([a,z])=>a<=t&&z>t).length<cap);
+  }
+  function ov70Action(b,tx,action,body,actor,now=Date.now()){
+    const o=b.overrun70;if(!o||!ov70Paid(b,tx)||!ov70Active.includes(lower(b.status)))throw Error('This service is not eligible for extensions.');
+    if(o.resolveBy&&now>=Date.parse(o.resolveBy))throw Error('The resolution window has expired.');
+    const hard=Date.parse(o.hardAt),estimate=Date.parse(o.initialEstimateAt);
+    if(action==='extension_propose'){
+      if(now<(o.cycle===0?estimate:hard))throw Error('Extensions are available once the agreed duration expires.');
+      if(o.pending)throw Error('Resolve the existing extension proposal first.');
+      const kind=lower(body.kind),minutes=Number(body.minutes),reason=clean(body.reason,300);
+      if(!['plus','minus','neutral'].includes(kind)||!Number.isInteger(minutes)||minutes<1||!reason)throw Error('Choose a whole number of minutes and explain the reason.');
+      if((kind==='plus'&&actor!=='buyer')||(kind==='minus'&&actor!=='provider'))throw Error('Only the client can request +; only the provider can request −.');
+      const accepted=o.extensions.filter(x=>x.status==='approved'),used=accepted.reduce((n,x)=>n+x.minutes,0);
+      if(accepted.length>=2||used+minutes>o.originalDurationMs/60000)throw Error('Extension limit reached: two extensions, at most the original duration in total.');
+      const from=Math.max(now,hard),to=from+minutes*60000;if(!ov70Capacity(b,from,to))throw Error('Extension conflicts with another booking or unavailable provider capacity. Choose less time.');
+      const basis=o.originalPrice*minutes/(o.originalDurationMs/60000);
+      const q={id:uuid(),kind,minutes,reason,actor,status:'proposed',charge:kind==='plus'?ov70Money(basis*.5):0,discount:kind==='minus'?ov70Money(basis*.2):0,proposedAt:iso(now),expiresAt:iso(Math.min(now+30*60000,o.resolveBy?Date.parse(o.resolveBy):Infinity))};
+      o.pending=q;ov70Notice(b,`proposal:${q.id}`,'Service extension proposed',`${kind==='plus'?'Client additional work':kind==='minus'?'Provider delay':'Neutral extension'} · ${minutes} minutes. The other party must review the terms.`,now);ov70Event(b,'service_extension_proposed',now,{proposalId:q.id,kind,actor,minutes});return;
+    }
+    const q=o.pending;if(!q||String(body.proposalId||'')!==String(q.id)||now>=Date.parse(q.expiresAt))throw Error('The extension proposal has expired or changed.');
+    if(q.status!=='proposed')throw Error('This extension has been accepted; use the payment controls or request review.');
+    if(action==='extension_cancel'){
+      if(actor!==q.actor)throw Error('Only the proposing party can withdraw this proposal.');q.status='withdrawn';o.extensions.push(q);o.pending=null;ov70Event(b,'service_extension_withdrawn',now,{proposalId:q.id});return;
+    }
+    if(actor===q.actor)throw Error('The other party must respond to this proposal.');
+    if(action==='extension_decline'){q.status='declined';o.extensions.push(q);o.pending=null;ov70Notice(b,`declined:${q.id}`,'Extension declined','The original deadline still applies.',now);ov70Event(b,'service_extension_declined',now,{proposalId:q.id});return;}
+    if(action!=='extension_accept')throw Error('Unknown extension action.');
+    const from=Math.max(now,hard),to=from+q.minutes*60000;if(!ov70Capacity(b,from,to))throw Error('Availability has changed; this extension now conflicts with another booking.');
+    if(q.kind==='plus'&&q.charge>0&&!ov71DemoFor(tx)){
+      if(!ov71SandboxFor(tx))throw Error('Additional collection is available only with the configured MTN sandbox and persistent database.');
+      q.status='awaiting_payment';q.acceptedBy=actor;q.acceptedAt=iso(now);q.expiresAt=iso(Math.min(now+30*60000,o.resolveBy?Date.parse(o.resolveBy):Infinity));
+      ov70Notice(b,`payment:${q.id}`,'Extension accepted · payment required','The client must confirm an additional MTN sandbox collection before the extension can begin.',now);ov70Event(b,'extension_awaiting_sandbox_payment',now,{proposalId:q.id,charge:q.charge});return;
+    }
+    q.acceptedBy=actor;q.acceptedAt=iso(now);q.simulatedCollection=q.kind==='plus'&&q.charge>0&&ov71DemoFor(tx);
+    ov71Activate(b,tx,q,now);
+  }
+  function ov71Activate(b,tx,q,now){
+    const o=b.overrun70,hard=Date.parse(o.hardAt),from=Math.max(now,hard),to=from+q.minutes*60000,actor=q.acceptedBy;
+    if(o.pending!==q||!ov70Paid(b,tx)||!ov70Active.includes(lower(b.status))||now>=Date.parse(q.expiresAt)||o.resolveBy&&now>=Date.parse(o.resolveBy)||!ov70Capacity(b,from,to))throw Error('Service window changed; extension requires review.');
+    if(q.kind==='plus'&&q.charge>0&&!q.simulatedCollection&&q.collection?.status!=='successful')throw Error('Additional payment has not been verified.');
+    q.status='approved';q.startsAt=iso(from);q.endsAt=iso(to);
+    // When already frozen, restart from now, preserving elapsed service only.
+    if(now>=hard){o.elapsedBeforeMs=ov70Elapsed(o,hard);o.segmentStartAt=iso(now);}
+    o.hardAt=iso(to);o.cycle++;o.staleAt=null;o.resolveBy=null;o.frozenElapsedMs=null;o.legacyMigrationAt=null;o.discount=ov70Money(o.discount+q.discount);o.extraCharge=ov70Money(o.extraCharge+q.charge);o.extensions.push(q);o.pending=null;b.status='in_progress';b.completionGraceEndsAt=o.hardAt;
+    if(q.charge||q.discount)o.settlementReviewRequired=true;
+    ov70Notice(b,`accepted:${q.id}`,'Extension agreed',`${q.minutes} minutes authorized. ${q.simulatedCollection?'Additional payment is simulated only. ':q.collection?.status==='successful'?'MTN sandbox collection verified. ':''}${q.discount?'Client discount recorded for settlement review. ':''}No further automatic grace period applies.`,now);ov70Event(b,'service_extension_approved',now,{proposalId:q.id,charge:q.charge,discount:q.discount,acceptedBy:actor,proposedBy:q.actor});
+  }
+  // A top-up has its own durable reference, never changes the original transaction amount/reference,
+  // and never activates from a callback or browser assertion. Only the MTN GET result can authorize it.
+  async function ov71Save(b,tx){b.updatedAt=nowIso();await persist('booking',b);syncTx(b);if(dbEnabled())await dbUpsertTransaction(tx);}
+  async function ov71Pay(b,tx,body,actor){
+    const o=b.overrun70,q=o?.pending,now=Date.now();
+    if(actor!=='buyer'||!q||q.id!==String(body.proposalId||'')||q.status!=='awaiting_payment'||q.kind!=='plus'||q.collection||!ov71SandboxFor(tx)||!ov70Paid(b,tx)||!ov70Active.includes(lower(b.status))||now>=Date.parse(q.expiresAt)||o.resolveBy&&now>=Date.parse(o.resolveBy))throw Error('No eligible additional sandbox payment; check the existing payment instead.');
+    const from=Math.max(now,Date.parse(o.hardAt));if(!ov70Capacity(b,from,from+q.minutes*60000))throw Error('The extension slot is no longer available. Do not pay.');
+    if(ov71Busy.has(b.id))throw Error('Payment is already being processed.');
+    ov71Busy.add(b.id);
+    const c=q.collection={reference:crypto.randomUUID(),externalId:q.id,amount:q.charge,currency:String(process.env.MOMO_CURRENCY||'ZMW'),payer:momoNormalizeMsisdn(b.buyerPhone),status:'unknown',createdAt:iso(now),provider:'mtn_sandbox'};
+    o.settlementReviewRequired=true; // block ordinary money movement while an extra collection may exist
+    try{
+      // Persist reference first. On a network failure never initiate another collection automatically.
+      await ov71Save(b,tx);
+      recordLedger(null,tx,'extension_collection_initiated',{reference:c.reference,amount:c.amount,currency:c.currency,provider:'mtn_momo',meta:{bookingId:b.id,proposalId:q.id}});
+      try{await momoRequestToPay({referenceId:c.reference,amount:c.amount,currency:c.currency,msisdn:c.payer,externalId:c.externalId,payerMessage:'TutoPay sandbox service extension',payeeNote:'Service extension '+q.id});c.status='pending';}catch(err){c.status='unknown';c.lastError='Submission not confirmed; re-check the existing reference. Do not submit a second payment.';}
+      await ov71Save(b,tx);
+    }finally{ov71Busy.delete(b.id);}
+    await ov71Check(b,tx,q,true);
+  }
+  async function ov71Check(b,tx,q,force=false){
+    const c=q?.collection,o=b.overrun70;
+    if(!c||!['pending','unknown'].includes(c.status)||!ov71SandboxFor(tx)||ov71Busy.has(b.id))return;
+    const now=Date.now();if(!force&&now-(ov71CheckTimes.get(c.reference)||0)<15000)return;
+    if(force&&now-(ov71CheckTimes.get(c.reference)||0)<3000)return;
+    ov71CheckTimes.set(c.reference,now);ov71Busy.add(b.id);
+    try{
+      let raw;try{raw=await momoGetRequestToPayStatus(c.reference);}catch(err){return;}
+      const status=String(raw?.status||'').toUpperCase();if(status==='PENDING'&&c.status==='pending')return;c.checkedAt=nowIso();
+      if(status==='SUCCESSFUL'){
+        const matches=String(raw.externalId||'')===c.externalId&&String(raw.currency||'').toUpperCase()===c.currency.toUpperCase()&&Number.isFinite(Number(raw.amount))&&Math.abs(Number(raw.amount)-c.amount)<.009&&(!raw.payer?.partyId||momoNormalizeMsisdn(raw.payer.partyId)===c.payer);
+        if(!matches){c.status='mismatch';c.lastError='Sandbox returned mismatching collection terms; staff must verify.';if(!tx.disputeActive&&ov70Paid(b,tx))ov70Refer(b,tx,'extension_collection_mismatch');}
+        else{
+          c.status='successful';c.confirmedAt=nowIso();c.financialTransactionId=String(raw.financialTransactionId||'');delete c.lastError;
+          recordLedger(null,tx,'extension_collection_confirmed',{reference:c.reference,amount:c.amount,currency:c.currency,provider:'mtn_momo',meta:{bookingId:b.id,proposalId:q.id,partnerFinancialId:c.financialTransactionId}});
+          try{ov71Activate(b,tx,q,Date.now());}catch(err){q.collectionNeedsReview=true;ov70Notice(b,`unapplied:${q.id}`,'Sandbox payment confirmed after service window changed','Additional collection requires staff reconciliation. No extension was activated.');if(!tx.disputeActive&&ov70Paid(b,tx))ov70Refer(b,tx,'extension_paid_but_window_unavailable');}
+        }
+      }else if(['FAILED','REJECTED'].includes(status)){
+        c.status='failed';c.failedAt=nowIso();recordLedger(null,tx,'extension_collection_failed',{reference:c.reference,amount:c.amount,currency:c.currency,provider:'mtn_momo',meta:{bookingId:b.id,proposalId:q.id}});
+        if(o.pending===q){q.status='payment_failed';o.extensions.push(q);o.pending=null;ov70Notice(b,`payment_failed:${q.id}`,'Extension payment failed','The extension did not start. You may propose another extension if time and capacity allow.');}
+        if(!o.reviewReason&&!o.discount&&!o.extraCharge&&!ov71Summary(o).unverified&&!ov71Summary(o).sandboxCollected)o.settlementReviewRequired=false;
+      }else if(status==='PENDING'){c.status='pending';delete c.lastError;}
+      else return;
+      await ov71Save(b,tx);
+    }finally{ov71Busy.delete(b.id);}
+  }
+  async function ov71Sweep(){
+    if(!ov71SandboxEnabled())return;
+    const candidates=[];for(const b of bookings){const tx=txFor(b),o=b.overrun70;if(!tx||!o||!ov71SandboxFor(tx))continue;for(const q of [...(o.extensions||[]),...(o.pending?[o.pending]:[])])if(['pending','unknown'].includes(q.collection?.status)&&!ov71Busy.has(b.id))candidates.push({b,tx,q});}
+    candidates.sort((a,z)=>(ov71CheckTimes.get(a.q.collection.reference)||0)-(ov71CheckTimes.get(z.q.collection.reference)||0));
+    for(const {b,tx,q} of candidates.slice(0,3))try{await ov71Check(b,tx,q);}catch(err){console.error('[v071] extension verification',err.message);}
+  }
+  globalThis.__tp71ExtensionSweep=ov71Sweep;
+  globalThis.__tp71ExtensionSummary=ov71Summary;
   function prune(){
     if(dbEnabled()&&!loadedFromDb)return;
     if(typeof globalThis.__tp65Reconcile==='function')globalThis.__tp65Reconcile(bookings);
@@ -8126,7 +8301,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
         b.status='booked';b.paymentDueAt=null;b.paidAt=tx.paidAt||nowIso();b.bookedAt=b.paidAt;b.reservationExpiresAt=null;b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'system',action:'partner_payment_confirmed'});syncTx(b);persist('booking',b).catch(()=>{});
       }
       // v0.67: repair the transaction projection for already-paid Classic bookings.
-      if(tx&&lower(tx.paymentStatus)==='paid'&&!['cancelled','canceled','refunded','partially_refunded','failed'].includes(lower(tx.status))&&['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider','completed'].includes(lower(b.status))){
+      if(tx&&lower(tx.paymentStatus)==='paid'&&!['cancelled','canceled','refunded','partially_refunded','failed'].includes(lower(tx.status))&&['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','service_stale','service_resolution_review','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider','completed'].includes(lower(b.status))){
         const projected=lower(b.status);
         if(lower(tx.serviceFulfilmentStatus)!==projected||tx.serviceStartAt!==(b.proposedStartAt||b.neededAt||null)||tx.serviceStartedAt!==(b.actualStartedAt||null)||tx.serviceCompletionEligibleAt!==(b.completionEligibleAt||null)||tx.serviceExpectedCompletionAt!==(b.expectedCompletionAt||null)||tx.serviceStartGraceEndsAt!==(b.startGraceEndsAt||null)||tx.serviceClientRatingSubmittedAt!==(b.clientRatingSubmittedAt||null)||tx.servicePaymentReviewRequired!==!!b.servicePaymentReviewRequired||tx.servicePaymentVerificationRequired!==!!b.paymentVerificationRequired)syncTx(b);
       }
@@ -8156,13 +8331,12 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
           }
         }
       }
-      if(lower(b.status)==='in_progress'&&b.expectedCompletionAt){
-        const expectedMs=Date.parse(b.expectedCompletionAt);
-        const graceEndMs=b.completionGraceEndsAt?Date.parse(b.completionGraceEndsAt):(Number.isFinite(expectedMs)?expectedMs+completionGraceMs(b):NaN);
-        if(!b.completionGraceEndsAt&&Number.isFinite(graceEndMs)){b.completionGraceEndsAt=iso(graceEndMs);b.updatedAt=nowIso();syncTx(b);persist('booking',b).catch(()=>{});}
-        if(Number.isFinite(graceEndMs)&&now>=graceEndMs){
-          b.status='completion_overdue';b.completionOverdueAt=b.completionOverdueAt||nowIso();b.updatedAt=b.completionOverdueAt;bookingHistory(b).push({at:b.updatedAt,actor:'system',action:'service_completion_overdue',expectedCompletionAt:b.expectedCompletionAt,graceEndedAt:b.completionGraceEndsAt});syncTx(b);persist('booking',b).catch(()=>{});
-        }
+      if(ov70Tick(b,tx,now)){syncTx(b);persist('booking',b).catch(e=>console.error('[v070] deadline persistence',e.message));}
+      if(lower(b.status)==='service_resolution_review'&&b.overrun70?.reviewReason&&ov70Paid(b,tx)&&!tx.dispute){ov70Refer(b,tx,b.overrun70.reviewReason,Date.parse(b.overrun70.reviewAt)||now);syncTx(b);persist('booking',b).catch(e=>console.error('[v070] review recovery',e.message));}
+      if(b.overrun70&&ov70Paid(b,tx)){
+        const state70=lower(b.status),buyerDue=Date.parse(b.buyerReviewDueAt||''),settlementDue=Date.parse(b.clientCompletedAt||'')+OV70_STALE;
+        if(state70==='provider_delivered'&&Number.isFinite(buyerDue)&&now>=buyerDue){ov70Refer(b,tx,'service_client_review_expired',now);syncTx(b);persist('booking',b).catch(e=>console.error('[v070] review persistence',e.message));}
+        else if(['awaiting_rating','ready_for_release'].includes(state70)&&Number.isFinite(settlementDue)&&now>=settlementDue){ov70Refer(b,tx,'service_settlement_response_expired',now);syncTx(b);persist('booking',b).catch(e=>console.error('[v070] review persistence',e.message));}
       }
       if(tx&&['completed','released'].includes(lower(tx.status))&&lower(b.status)==='ready_for_release'){
         b.status='completed';b.settledAt=tx.completedAt||nowIso();b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'system',action:'partner_release_completed'});syncTx(b);persist('booking',b).catch(()=>{});
@@ -8275,7 +8449,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     r.adminNote=note||r.adminNote||'';r.updatedAt=nowIso();r.history.push({at:r.updatedAt,actor:req.user.phone,action,note});await persist('review',r);logAudit(req,'service_provider_review_action',{reviewId:r.id,providerPhone:r.providerPhone,streamId:r.streamId,action});res.json({ok:true,review:r,stream:{id:stream.id,name:stream.name,...streamScore(stream),suspended:!!stream.suspended,active:stream.active!==false}});
   });
 
-  app.get('/api/services/bookings',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();let mine;if(req.user.role==='admin')mine=bookings;else if(req.user.role==='seller'){const visible=new Set(pendingQueue(req.user.phone).slice(0,3).map(b=>String(b.id)));mine=bookings.filter(b=>tpRequestPhoneMatches(b.providerPhone,req.user.phone)&&(lower(b.status)!==PENDING||visible.has(String(b.id))));}else mine=bookings.filter(b=>tpRequestPhoneMatches(b.buyerPhone,req.user.phone));const output=mine.map(b=>{const s=streamById(b.streamId);const score=s?streamScore(s):null;const now=Date.now(),eligibleAt=Date.parse(b.completionEligibleAt||'');return{...b,serviceWorkflowStatus:b.status,workflowStatus:b.status,queuePosition:lower(b.status)===PENDING?queuePosition(b):null,deliveryEligible:['in_progress','completion_overdue'].includes(lower(b.status))&&Number.isFinite(eligibleAt)&&now>=eligibleAt,stream:s?{id:s.id,name:s.name,roleLabel:s.roleLabel,avatarUrl:s.avatarUrl,stars:score.stars,scorePoints:score.points,provisional:score.provisional}:null};});const ordered=output.sort((a,b)=>{if(req.user.role==='seller'){const ap=lower(a.status)===PENDING,bp=lower(b.status)===PENDING;if(ap!==bp)return ap?-1:1;if(ap&&bp)return queueStableCompare(a,b);}return Date.parse(b.updatedAt||b.createdAt)-Date.parse(a.updatedAt||a.createdAt);});res.json({ok:true,bookings:ordered.slice(0,250)});});
+  app.get('/api/services/bookings',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();let mine;if(req.user.role==='admin')mine=bookings;else if(req.user.role==='seller'){const visible=new Set(pendingQueue(req.user.phone).slice(0,3).map(b=>String(b.id)));mine=bookings.filter(b=>tpRequestPhoneMatches(b.providerPhone,req.user.phone)&&(lower(b.status)!==PENDING||visible.has(String(b.id))));}else mine=bookings.filter(b=>tpRequestPhoneMatches(b.buyerPhone,req.user.phone));const output=mine.map(b=>{const s=streamById(b.streamId);const score=s?streamScore(s):null;const now=Date.now(),eligibleAt=Date.parse(b.completionEligibleAt||'');return{...b,serviceWorkflowStatus:b.status,workflowStatus:b.status,queuePosition:lower(b.status)===PENDING?queuePosition(b):null,deliveryEligible:['in_progress','completion_overdue','service_stale'].includes(lower(b.status))&&Number.isFinite(eligibleAt)&&now>=eligibleAt,stream:s?{id:s.id,name:s.name,roleLabel:s.roleLabel,avatarUrl:s.avatarUrl,stars:score.stars,scorePoints:score.points,provisional:score.provisional}:null};});const ordered=output.sort((a,b)=>{if(req.user.role==='seller'){const ap=lower(a.status)===PENDING,bp=lower(b.status)===PENDING;if(ap!==bp)return ap?-1:1;if(ap&&bp)return queueStableCompare(a,b);}return Date.parse(b.updatedAt||b.createdAt)-Date.parse(a.updatedAt||a.createdAt);});res.json({ok:true,bookings:ordered.slice(0,250)});});
 
   app.post('/api/services/:itemCode/bookings',requireAuth,async(req,res)=>{try{await load();}catch(e){return res.status(503).json({error:'Could not load service scheduling. Please retry.'});}prune();if(req.user.role!=='buyer'&&req.user.role!=='admin')return res.status(403).json({error:'Only buyers can request a service booking.'});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});const state=snapshot(item);if(['paused','offline','suspended','setup_required','no_active_streams'].includes(state.status))return res.status(409).json({error:state.status==='paused'?'This service is paused.':state.status==='suspended'?'This provider is temporarily unavailable because service privileges are suspended.':state.status==='setup_required'?'This provider must complete staff/service-stream setup before taking bookings.':state.status==='no_active_streams'?'This provider currently has no active service staff available.':'This instant service is not live.'});const neededAt=normalizeServiceDate(req.body&&req.body.neededAt),location=clean(req.body&&req.body.location,180),scope=clean(req.body&&req.body.scope,600),clientLocationPin=normalizeLocationPin(req.body&&(req.body.serviceLocationPin||req.body.clientLocationPin),'client_gps');if(!neededAt||!Number.isFinite(serviceDateMs(neededAt))||!location||scope.length<10)return res.status(400).json({error:'Required time, location and a clear service description are required.'});const allowedFulfilmentMethods=serviceFulfilmentCapabilities(item);if(!allowedFulfilmentMethods.length)return res.status(409).json({error:'This service listing has incompatible delivery and operating settings. The provider must correct the listing before taking bookings.'});const tp65Reschedule=globalThis.__tp65RescheduleCheck?globalThis.__tp65RescheduleCheck(req,item,neededAt):{ok:true};if(tp65Reschedule.error)return res.status(tp65Reschedule.code||409).json({error:tp65Reschedule.error});const b={id:uuid(),itemCode:String(item.code),itemTitle:item.title,buyerPhone:req.user.phone,providerPhone:item.sellerPhone,neededAt,location,scope,clientLocationPin,durationMinutes:serviceMinutes(item),durationHours:serviceMinutes(item)/60,requestedDurationMinutes:serviceMinutes(item),turnaroundMinutes:Number(item.turnaroundMinutes||0),availabilityMode:availabilityMode(item),allowedFulfilmentMethods,fulfilmentMethod:allowedFulfilmentMethods.length===1?allowedFulfilmentMethods[0]:null,fulfilmentLocation:allowedFulfilmentMethods.length===1?fulfilmentLocationFor(item,{location},allowedFulfilmentMethods[0]):null,fulfilmentPin:allowedFulfilmentMethods.length===1?fulfilmentPinFor(item,{location,clientLocationPin},allowedFulfilmentMethods[0]):null,fulfilmentSelectedBy:allowedFulfilmentMethods.length===1?'system':null,fulfilmentAgreedAt:null,status:PENDING,queueSequence:nextProviderQueueSequence(item.sellerPhone),reservationExpiresAt:null,createdAt:nowIso(),updatedAt:nowIso(),reviewWindowStartedAt:null,responseDueAt:null,timedOutAt:null,proposedStartAt:null,agreedPrice:null,providerNote:'',streamId:null,streamName:null,history:[{at:nowIso(),actor:'buyer',action:'booking_requested'}]};if(tp65Reschedule.parent){b.rescheduledFromBookingId=String(tp65Reschedule.parent.serviceBookingId||tp65Reschedule.parent.id);} saveRequestForBooking(b,item);bookings.push(b);await persist('booking',b);if(tp65Reschedule.parent)await globalThis.__tp65RescheduleFinish(tp65Reschedule.parent,b);prune();logAudit(req,'service_booking_requested',{bookingId:b.id,itemCode:item.code,providerPhone:item.sellerPhone});b.queuePosition=queuePosition(b);res.status(201).json({ok:true,booking:b,availability:snapshot(item)});});
 
@@ -8291,13 +8465,32 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     } else return res.status(409).json({error:'No buyer response is required for this booking.'});b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'buyer',action});const tx=syncTx(b);await persist('booking',b);res.json({ok:true,booking:b,transaction:tx?{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)}:null,availability:snapshot(itemByCode(b.itemCode))});});
 
   app.post('/api/services/bookings/:id/status',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(!b)return res.status(404).json({error:'Booking not found.'});const action=lower(req.body&&req.body.action||req.body&&req.body.status),isBuyer=tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role==='buyer',isProvider=tpRequestPhoneMatches(req.user.phone,b.providerPhone)&&req.user.role==='seller',isAdmin=req.user.role==='admin';const st=lower(b.status),tx=txFor(b);if(b.disputeActive||tx&&(tx.disputeActive||lower(tx.status)==='disputed'))return res.status(409).json({error:'Service actions are paused while the issue is under review.'});
-    if(['client_ready','provider_start','provider_delivered','client_completed'].includes(action)&&(!tx||lower(tx.paymentStatus)!=='paid'||b.servicePaymentReviewRequired||b.paymentVerificationRequired||['cancelled','canceled','refunded','partially_refunded','completed','released','settled','failed'].includes(lower(tx.status))||!globalThis.__tp68DeliveryView(tx).verified))return res.status(409).json({error:'A verified, active protected payment is required for service delivery.'});
-    if(action==='client_ready'){
+    if(['client_ready','provider_start','provider_delivered','client_completed','extension_propose','extension_accept','extension_decline','extension_cancel','extension_pay','extension_recheck','extension_payment_cancel','extension_settlement_review','extension_review_now'].includes(action)&&(!tx||lower(tx.paymentStatus)!=='paid'||b.servicePaymentReviewRequired||b.paymentVerificationRequired||['cancelled','canceled','refunded','partially_refunded','completed','released','settled','failed'].includes(lower(tx.status))||!globalThis.__tp68DeliveryView(tx).verified))return res.status(409).json({error:'A verified, active protected payment is required for service delivery.'});
+    if(ov71Busy.has(b.id))return res.status(409).json({error:'Extension payment verification is in progress. Try again shortly.'});
+    if(['extension_pay','extension_recheck','extension_payment_cancel'].includes(action)){
+      if(!isBuyer)return res.status(403).json({error:'Only the client can manage the additional payment.'});
+      const q=b.overrun70?.pending;
+      try{
+        if(action==='extension_pay')await ov71Pay(b,tx,req.body||{},'buyer');
+        else if(!q||q.id!==String(req.body?.proposalId||''))throw Error('Extension proposal changed. Refresh the transaction.');
+        else if(action==='extension_recheck'){if(!q.collection)throw Error('No additional payment reference exists.');await ov71Check(b,tx,q,true);}
+        else {if(q.status!=='awaiting_payment'||q.collection)throw Error('An initiated payment cannot be cancelled; re-check or request review.');q.status='withdrawn_before_payment';b.overrun70.extensions.push(q);b.overrun70.pending=null;ov70Event(b,'extension_cancelled_before_payment');}
+      }catch(err){return res.status(409).json({error:err.message});}
+    } else if(['extension_propose','extension_accept','extension_decline','extension_cancel'].includes(action)){
+      if(!isBuyer&&!isProvider)return res.status(403).json({error:'Only the assigned service parties can negotiate an extension.'});
+      try{ov70Action(b,tx,action,req.body||{},isBuyer?'buyer':'provider');}catch(err){return res.status(409).json({error:err.message});}
+    } else if(action==='extension_review_now'){
+      if((!isBuyer&&!isProvider)||st!=='service_stale'||!b.overrun70)return res.status(409).json({error:'Only the parties to a stale service can request immediate review.'});
+      ov70Refer(b,tx,'service_stale_party_requested_review',Date.now());
+    } else if(action==='extension_settlement_review'){
+      if(!isBuyer||st!=='ready_for_release'||!b.overrun70?.settlementReviewRequired||!b.clientRatingSubmittedAt)return res.status(409).json({error:'The rated service must be ready for adjusted settlement review.'});
+      ov70Refer(b,tx,'service_adjusted_settlement',Date.now());
+    } else if(action==='client_ready'){
       if(!isBuyer&&!isAdmin)return res.status(403).json({error:'Only the client can confirm readiness.'});if(st!=='awaiting_client_start')return res.status(409).json({error:st==='booked'?'The agreed service start time has not arrived yet.':st==='start_window_expired'?'The agreed start window expired. Reschedule or cancel/request resolution.':'This booking is not awaiting client readiness.'});const scheduled=serviceDateMs(b.proposedStartAt||b.neededAt||'');if(!Number.isFinite(scheduled)||Date.now()+5000<scheduled)return res.status(409).json({error:'The agreed service start time has not arrived yet.'});const startDeadline=startWindowDeadlineMs(b);if(Number.isFinite(startDeadline)&&Date.now()>startDeadline)return res.status(409).json({error:'The agreed start window expired. Reschedule or cancel/request resolution.'});b.startGraceEndsAt=Number.isFinite(startDeadline)?iso(startDeadline):b.startGraceEndsAt;b.clientReadyAt=nowIso();b.providerStartDeadline=Number.isFinite(startDeadline)?iso(startDeadline):null;b.status='awaiting_provider_start';bookingHistory(b).push({at:b.clientReadyAt,actor:'buyer',action:'client_ready',sharedStartDeadline:b.providerStartDeadline});
     } else if(action==='provider_start'){
-      if(!isProvider&&!isAdmin)return res.status(403).json({error:'Only the assigned service provider can start service delivery.'});if(st!=='awaiting_provider_start')return res.status(409).json({error:st==='start_window_expired'?'The agreed start window expired. Reschedule or cancel/request resolution.':'The client must first confirm that the service can start.'});const startDeadline=startWindowDeadlineMs(b);if(Number.isFinite(startDeadline)&&Date.now()>startDeadline)return res.status(409).json({error:'The agreed start window expired. Reschedule or cancel/request resolution.'});b.actualStartedAt=nowIso();b.expectedCompletionAt=iso(Date.parse(b.actualStartedAt)+bookingDurationMs(b));b.completionEligibleAt=iso(Date.parse(b.actualStartedAt)+bookingDurationMs(b)*.70);b.completionGraceEndsAt=iso(Date.parse(b.expectedCompletionAt)+completionGraceMs(b));b.completionOverdueAt=null;b.status='in_progress';if(tx){tx.liveLocation=null;tx.liveLocationStoppedAt=b.actualStartedAt;}bookingHistory(b).push({at:b.actualStartedAt,actor:'provider',action:'service_started'});
+      if(!isProvider&&!isAdmin)return res.status(403).json({error:'Only the assigned service provider can start service delivery.'});if(st!=='awaiting_provider_start')return res.status(409).json({error:st==='start_window_expired'?'The agreed start window expired. Reschedule or cancel/request resolution.':'The client must first confirm that the service can start.'});const startDeadline=startWindowDeadlineMs(b);if(Number.isFinite(startDeadline)&&Date.now()>startDeadline)return res.status(409).json({error:'The agreed start window expired. Reschedule or cancel/request resolution.'});const actualNow=Date.now();if(!ov70Capacity(b,actualNow,actualNow+bookingDurationMs(b)+completionGraceMs(b)))return res.status(409).json({error:'Starting now would overlap a reserved service window including the free grace period. Propose a new start or contact support.'});b.actualStartedAt=iso(actualNow);b.expectedCompletionAt=iso(Date.parse(b.actualStartedAt)+bookingDurationMs(b));b.completionEligibleAt=iso(Date.parse(b.actualStartedAt)+bookingDurationMs(b)*.70);b.completionGraceEndsAt=iso(Date.parse(b.expectedCompletionAt)+completionGraceMs(b));b.completionOverdueAt=null;b.status='in_progress';ov70Init(b,Date.now());if(tx){tx.liveLocation=null;tx.liveLocationStoppedAt=b.actualStartedAt;}bookingHistory(b).push({at:b.actualStartedAt,actor:'provider',action:'service_started'});
     } else if(action==='provider_delivered'){
-      if(!isProvider&&!isAdmin)return res.status(403).json({error:'Only the assigned service provider can mark the service delivered.'});if(!['in_progress','completion_overdue'].includes(st))return res.status(409).json({error:'Service delivery has not been started.'});if(!Number.isFinite(Date.parse(b.completionEligibleAt||''))||Date.now()<Date.parse(b.completionEligibleAt))return res.status(409).json({error:'Service delivered can be confirmed only after at least 70% of the estimated service duration has elapsed.'});b.providerDeliveredAt=nowIso();b.buyerReviewDueAt=iso(Date.now()+DELIVERY_REVIEW_MS);b.status='provider_delivered';bookingHistory(b).push({at:b.providerDeliveredAt,actor:'provider',action:'service_delivered'});
+      if(!isProvider&&!isAdmin)return res.status(403).json({error:'Only the assigned service provider can mark the service delivered.'});if(!['in_progress','completion_overdue','service_stale'].includes(st))return res.status(409).json({error:'Service delivery has not been started.'});if(b.overrun70?.pending)return res.status(409).json({error:'Withdraw or decline the pending extension before declaring completion.'});if(!Number.isFinite(Date.parse(b.completionEligibleAt||''))||Date.now()<Date.parse(b.completionEligibleAt))return res.status(409).json({error:'Service delivered can be confirmed only after at least 70% of the estimated service duration has elapsed.'});b.providerDeliveredAt=nowIso();b.buyerReviewDueAt=iso(Date.now()+DELIVERY_REVIEW_MS);b.status='provider_delivered';bookingHistory(b).push({at:b.providerDeliveredAt,actor:'provider',action:'service_delivered'});
     } else if(action==='client_completed'){
       if(!isBuyer&&!isAdmin)return res.status(403).json({error:'Only the client can confirm service completion.'});if(st!=='provider_delivered')return res.status(409).json({error:'The provider has not yet marked the service delivered.'});b.clientCompletedAt=nowIso();b.status='awaiting_rating';bookingHistory(b).push({at:b.clientCompletedAt,actor:'buyer',action:'service_completion_confirmed'});if(tx){tx.status='delivered';tx.deliveredAt=b.clientCompletedAt;}
     } else if(action==='buyer_request_reschedule'||action==='buyer_propose_reschedule'||action==='buyer_counter_reschedule'){
@@ -8307,7 +8500,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     } else if(action==='provider_decline_reschedule'){
       if(!isProvider&&!isAdmin)return res.status(403).json({error:'Only the provider can decline the customer’s proposed time.'});if(st!=='reschedule_pending_provider')return res.status(409).json({error:'There is no customer-proposed time awaiting provider response.'});b.proposedRescheduleAt=null;b.rescheduleProposedBy=null;b.status='start_window_expired';b.rescheduleReason='missed_start';updateLinkedRequest(b,'start_window_expired');bookingHistory(b).push({at:nowIso(),actor:'provider',action:'buyer_reschedule_declined'});
     } else if(action==='request_reschedule'){
-      if(!isProvider&&!isAdmin)return res.status(403).json({error:'Only the provider can propose a replacement time.'});if(!['booked','awaiting_client_start','reschedule_required_payment','start_window_expired','reschedule_pending_provider'].includes(st))return res.status(409).json({error:'This booking can no longer be rescheduled from the provider console.'});const paymentMissed=st==='reschedule_required_payment',missedStart=['start_window_expired','reschedule_pending_provider'].includes(st);const newStart=normalizeServiceDate(req.body&&req.body.newStartAt);if(!newStart||!Number.isFinite(serviceDateMs(newStart))||serviceDateMs(newStart)<=Date.now())return res.status(400).json({error:'Choose a valid future replacement time.'});const s=streamById(b.streamId),check=streamCanTake(s,newStart,bookingDurationMinutes(b),b.turnaroundMinutes,b.id);if(!check.ok)return res.status(409).json({error:check.reason});b.proposedRescheduleAt=newStart;b.rescheduleRequestedAt=nowIso();b.rescheduleReason=paymentMissed?'payment_missed':(missedStart?'missed_start':(b.rescheduleReason||'provider_request'));b.rescheduleProposedBy='provider';b.status='reschedule_pending_client';updateLinkedRequest(b,'provider_reschedule_proposed');bookingHistory(b).push({at:b.rescheduleRequestedAt,actor:'provider',action:paymentMissed?'payment_missed_reschedule_proposed':(missedStart?'missed_start_reschedule_proposed':'reschedule_requested'),newStartAt:newStart});
+      if(!isProvider&&!isAdmin)return res.status(403).json({error:'Only the provider can propose a replacement time.'});if(!['booked','awaiting_client_start','awaiting_provider_start','reschedule_required_payment','start_window_expired','reschedule_pending_provider'].includes(st))return res.status(409).json({error:'This booking can no longer be rescheduled from the provider console.'});const paymentMissed=st==='reschedule_required_payment',missedStart=['start_window_expired','reschedule_pending_provider','awaiting_provider_start'].includes(st);const newStart=normalizeServiceDate(req.body&&req.body.newStartAt);if(!newStart||!Number.isFinite(serviceDateMs(newStart))||serviceDateMs(newStart)<=Date.now())return res.status(400).json({error:'Choose a valid future replacement time.'});const s=streamById(b.streamId),check=streamCanTake(s,newStart,bookingDurationMinutes(b),b.turnaroundMinutes,b.id);if(!check.ok)return res.status(409).json({error:check.reason});b.proposedRescheduleAt=newStart;b.rescheduleRequestedAt=nowIso();b.rescheduleReason=paymentMissed?'payment_missed':(missedStart?'missed_start':(b.rescheduleReason||'provider_request'));b.rescheduleProposedBy='provider';b.status='reschedule_pending_client';updateLinkedRequest(b,'provider_reschedule_proposed');bookingHistory(b).push({at:b.rescheduleRequestedAt,actor:'provider',action:paymentMissed?'payment_missed_reschedule_proposed':(missedStart?'missed_start_reschedule_proposed':'reschedule_requested'),newStartAt:newStart});
     } else return res.status(400).json({error:'That service action is not available.'});b.updatedAt=nowIso();syncTx(b);if(tx&&dbEnabled())dbUpsertTransaction(tx).catch(()=>{});await persist('booking',b);res.json({ok:true,booking:b,transaction:tx?{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)}:null,availability:snapshot(itemByCode(b.itemCode))});});
 
   app.post('/api/services/bookings/:id/rating',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(!b)return res.status(404).json({error:'Booking not found.'});if(!tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role!=='admin')return res.status(403).json({error:'Only the client can rate this service.'});const ratingTx=txFor(b);if(!ratingTx||lower(ratingTx.paymentStatus)!=='paid'||b.disputeActive||ratingTx.disputeActive||lower(ratingTx.status)!=='delivered'||b.servicePaymentReviewRequired||b.paymentVerificationRequired)return res.status(409).json({error:'Service rating requires an active, confirmed and undisputed service transaction.'});if(lower(b.status)!=='awaiting_rating')return res.status(409).json({error:'This booking is not awaiting a service rating.'});if(b.clientRatingSubmittedAt)return res.status(409).json({error:'This service has already been rated.'});const quality=Number(req.body&&req.body.quality),professionalism=Number(req.body&&req.body.professionalism||quality);if(![1,2,3,4,5].includes(quality)||![1,2,3,4,5].includes(professionalism))return res.status(400).json({error:'Choose a quality and professionalism rating from 1 to 5.'});b.clientRating={quality,professionalism,wouldUseAgain:req.body&&req.body.wouldUseAgain!==false,comment:clean(req.body&&req.body.comment,500),submittedAt:nowIso()};b.clientRatingSubmittedAt=b.clientRating.submittedAt;const scored=scoreBooking(b,b.clientRating);b.status='ready_for_release';b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'buyer',action:'service_rated',quality,professionalism,scoreDelta:scored.delta});const tx=syncTx(b);if(tx){tx.serviceClientRatingSubmittedAt=b.clientRatingSubmittedAt;tx.serviceReliabilityAdjustment=scored.delta;tx.serviceReliabilityScoreAfter=scored.stream.points;if(dbEnabled())dbUpsertTransaction(tx).catch(()=>{});}await persist('booking',b);logAudit(req,'service_rating_submitted',{bookingId:b.id,streamId:b.streamId,quality,delta:scored.delta,scoreAfter:scored.stream.points});res.json({ok:true,booking:b,transaction:tx?{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)}:null,reliability:scored,providerReliability:providerReliability(b.providerPhone)});});
@@ -10558,6 +10751,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       if (!isBuyer && !isSeller && !staff) continue;
       const txId = tx.id;
       const stage = nrTxStage(tx);
+      if(isBuyer||isSeller||staff){const o=tx.serviceOverrun70;if(o){if(staff&&tx.disputeActive&&o.reviewDueAt&&Date.now()>=Date.parse(o.reviewDueAt))list.push(nrNotif(`tx:${txId}:v070:staff-overdue`,me,{title:'Service review deadline exceeded',message:'This referred service is overdue for staff review. No automatic money movement has occurred.',severity:'warn',category:'staff_alert',txId,createdAt:o.reviewDueAt,actionLabel:'Open issues desk'}));for(const n of (o.notices||[]))list.push(nrNotif(`tx:${txId}:v070:${n.key}:${isBuyer?'buyer':isSeller?'provider':'staff'}`,me,{title:n.title,message:n.message,severity:'warn',category:'service',txId,createdAt:n.at,actionLabel:'View service'}));}}
 
       if (isSeller && tx.status === 'pending_payment') {
         list.push(nrNotif(`tx:${txId}:seller:new`, me, { title:'New buyer transaction started', message:`A buyer started a transaction for ${nrBaseTxNote(tx)}. Wait for payment confirmation before holding/releasing the item.`, severity:'info', category:'transaction', txId, createdAt:tx.createdAt||nowIso(), actionLabel:'Open transaction' }));
@@ -11908,7 +12102,8 @@ function financeValidationChecks(action, tx) {
   const duplicates = financialActions.filter(row => row.actionId !== action.actionId && row.txId === action.txId && row.type === action.type && FINANCE_OPEN_STATUSES.has(String(row.status)));
   const openActionHolds = (Array.isArray(action.holds) ? action.holds : []).filter(row => String(row.status || 'open') === 'open');
   return [
-    {key:'authorization',label:'Valid authorisation',ok:!exceptional || !!(action.authorization && action.authorization.byPhone),detail:exceptional ? 'Admin authorisation is required for this exceptional action.' : 'Routine policy authorisation is permitted.'},
+    {key:'service_adjustment',label:'Service adjusted settlement reviewed',ok:!tx||['collection','settlement_batch'].includes(String(action.type))||!(tx.serviceOverrun70?.settlementReviewRequired||globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId))?.overrun70?.settlementReviewRequired),detail:'Adjusted services require a separate reconciled settlement; the routine payout route is disabled.'},
+    {key:'authorization',label:'Valid authorisation' ,ok:!exceptional || !!(action.authorization && action.authorization.byPhone),detail:exceptional ? 'Admin authorisation is required for this exceptional action.' : 'Routine policy authorisation is permitted.'},
     {key:'amount',label:'Valid amount',ok:Number(action.amount) > 0 && (!tx || Number(action.amount) <= Number(tx.amount || action.amount)),detail:`${action.currency || 'ZMW'} ${Number(action.amount || 0).toFixed(2)}`},
     {key:'beneficiary',label:'Beneficiary available',ok:!!String(action.beneficiaryPhone || '').trim(),detail:String(action.beneficiaryPhone || 'Missing phone')},
     {key:'collection',label:'Original collection confirmed',ok:!tx || String(tx.paymentStatus || '').toLowerCase() === 'paid',detail:tx ? `paymentStatus=${tx.paymentStatus || 'unknown'}` : 'Transaction unavailable'},
@@ -11995,6 +12190,7 @@ function applyFinancePartnerResult(action, tx, rawStatus, reference, raw, actor=
   return action;
 }
 async function executeFinancePartnerAction(action, tx) {
+  if(tx&&(tx.serviceOverrun70?.settlementReviewRequired||globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId))?.overrun70?.settlementReviewRequired))throw Object.assign(new Error('Adjusted service requires separate reconciled settlement. Ordinary financial execution is disabled.'),{statusCode:409});
   const profile = financeExecutionProfile();
   if (!profile.enabled) {
     const error = new Error(profile.reason); error.statusCode = 409; throw error;
@@ -15492,7 +15688,7 @@ try {
     }
     if(['reschedule_required_payment','payment_expired'].includes(s)){if(linked.some(t=>paid(t)||outstanding(t))){b.servicePaymentReviewRequired=true;stateFields(b,'payment_review');update(b);}else expire(b,linked,deadline(b,null));return;}
     if(!['agreement_ready','payment_pending','payment_review'].includes(s)){
-      if(engine()?.bookings.includes(b)&&['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider','completed','case_resolved'].includes(s)){
+      if(engine()?.bookings.includes(b)&&['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','service_stale','service_resolution_review','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider','completed','case_resolved'].includes(s)){
         const t=linked.find(t=>String(t.id)===String(b.transactionId||''));
         if(t&&lower(t.paymentStatus)==='paid'&&!closed(t)&&!b.servicePaymentReviewRequired&&!t.disputeActive&&lower(t.status)!=='disputed'&&all.filter(x=>paid(x)||outstanding(x)).length===1&&b.paymentVerificationRequired){b.paymentVerificationRequired=false;history(b,'confirmed_payment_verification_cleared');engine().syncTx(b);update(b);}
         syncRows(b);
@@ -15587,7 +15783,7 @@ try {
     // No client/booking identities are exposed in the response.
     const streamIds=new Set(streams.map(x=>String(x.id)));
     const blockers=e.bookings.filter(b=>streamIds.has(String(b.streamId||''))&&e.slotBlockingStatuses.has(lower(b.status))&&e.activeSlotReservation(b)).map(b=>({b,start:e.bookingStartMs(b),end:e.bookingEndMs(b)})).filter(x=>Number.isFinite(x.start)&&Number.isFinite(x.end));
-    const requestedEnd=when+(minutes+turnaround)*60000;
+    const requestedEnd=when+(minutes*1.30+turnaround)*60000;
     const overlapping=blockers.filter(x=>x.start<requestedEnd&&when<x.end);
     const temporary=x=>['agreement_ready','payment_pending'].includes(lower(x.b.status))&&!x.b.paymentVerificationRequired&&!x.b.servicePaymentReviewRequired&&!txs(bid(x.b)).some(t=>paid(t)||outstanding(t));
     const waitingVerification=x=>['agreement_ready','payment_pending'].includes(lower(x.b.status))&&!temporary(x);
@@ -15658,10 +15854,11 @@ globalThis.__tp68DeliveryView=(t,readError=false)=>{
   const e=globalThis.__tp65ClassicEngine, now=Date.now();
   const b=e?.bookings.find(x=>String(x.id)===String(t.serviceBookingId));
   const st=low(t.status), pay=low(t.paymentStatus);
-  const result={version:'0.69',serverNow:new Date(now).toISOString(),state:b?low(b.status):low(t.serviceFulfilmentStatus),bookingId:t.serviceBookingId,blockedReason:null,verified:false};
+  const result={version:'0.71',serverNow:new Date(now).toISOString(),state:b?low(b.status):low(t.serviceFulfilmentStatus),bookingId:t.serviceBookingId,blockedReason:null,verified:false};
   if(readError||!e?.isLoaded()||!b){result.blockedReason='Service schedule could not be verified. Refresh or contact support; do not pay again.';return result;}
   if(String(b.transactionId||'')!==String(t.id)||!tpRequestPhoneMatches(b.buyerPhone,t.fromPhone)||!tpRequestPhoneMatches(b.providerPhone,t.toPhone)){result.blockedReason='Service booking and payment link do not match. Contact support.';return result;}
   Object.assign(result,{startAt:b.proposedStartAt||b.neededAt||null,graceEndsAt:b.startGraceEndsAt||null,providerStartDeadline:b.providerStartDeadline||null,startedAt:b.actualStartedAt||null,completionEligibleAt:b.completionEligibleAt||null,expectedCompletionAt:b.expectedCompletionAt||null,providerDeliveredAt:b.providerDeliveredAt||null,buyerReviewDueAt:b.buyerReviewDueAt||null,clientRatingSubmittedAt:b.clientRatingSubmittedAt||null,proposedRescheduleAt:b.proposedRescheduleAt||null});
+  if(b.overrun70)result.overrun={...JSON.parse(JSON.stringify(b.overrun70)),financialSummary:globalThis.__tp71ExtensionSummary(b.overrun70),demoTopupAvailable:PAYMENTS_MODE==='demo'&&low(t.paymentProvider)==='demo',sandboxCurrency:String(process.env.MOMO_CURRENCY||'ZMW'),sandboxTopupAvailable:PAYMENTS_MODE==='mtn_sandbox'&&low(t.paymentProvider)==='mtn_momo'&&/^https:\/\/sandbox\.momodeveloper\.mtn\.com\/?$/i.test(String(process.env.MOMO_BASE_URL||''))&&dbEnabled()};
   if(pay!=='paid'){result.blockedReason='Collection is not yet confirmed by the payment partner. Re-check the existing payment; do not pay again while verification is pending.';return result;}
   const matches=transactions.filter(x=>String(x.serviceBookingId||x.requestedServiceBookingId||'')===String(b.id));
   const financial=matches.filter(x=>low(x.paymentStatus)==='paid'||x.paidAt||(!['failed','unpaid'].includes(low(x.paymentStatus))&&(x.serviceCollectionInFlight||x.paymentRef||['pending','processing','initiated','unknown'].includes(low(x.paymentStatus)))));
@@ -15670,7 +15867,7 @@ globalThis.__tp68DeliveryView=(t,readError=false)=>{
   if(['completed','released','settled','refunded','partially_refunded','cancelled','canceled','failed'].includes(st))return result;
   if(b.servicePaymentReviewRequired||b.paymentVerificationRequired||t.servicePaymentReviewRequired||t.servicePaymentVerificationRequired){result.blockedReason='Payment requires verification or review. Do not pay again.';return result;}
   if(['payment_window_expired','reschedule_required_payment','payment_superseded','payment_review','rescheduled'].includes(result.state)){result.blockedReason='This payment needs review before service can start.';return result;}
-  if(!['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider'].includes(result.state)){result.blockedReason='Payment is recorded but the booking has not entered delivery. Contact support with this transaction ID.';return result;}
+  if(!['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','service_stale','service_resolution_review','provider_delivered','awaiting_rating','ready_for_release','start_window_expired','reschedule_pending_client','reschedule_pending_provider'].includes(result.state)){result.blockedReason='Payment is recorded but the booking has not entered delivery. Contact support with this transaction ID.';return result;}
   if(['booked','awaiting_client_start'].includes(result.state)&&!Number.isFinite(e.dateMs(result.startAt))){result.blockedReason='Agreed start time is missing or invalid. Contact support.';return result;}
   result.verified=true;return result;
 };
@@ -15679,3 +15876,11 @@ app.get('/api/tp68/service-health',(req,res)=>res.json({ok:!!globalThis.__tp65Cl
 // v0.69 deployment verification (public, no account or booking details).
 app.get('/api/tp69/service-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:!!globalThis.__tp65ClassicEngine,version:'0.69',schedulingVersion:'0.66',completionThreshold:0.70,serviceEngineLoaded:!!globalThis.__tp65ClassicEngine?.isLoaded()});});
 console.log('[TutoPay] v0.69 collection confirmation and service diagnostics loaded');
+
+// v0.70: durable booking deadlines are re-evaluated after restart and every 15 seconds.
+let tp70SweepRunning=false;
+setInterval(async()=>{if(tp70SweepRunning||!dbReady)return;tp70SweepRunning=true;try{const e=globalThis.__tp65ClassicEngine;await e.load();e.prune();await globalThis.__tp71ExtensionSweep?.();}catch(err){console.error('[v071] deadline sweep',err.message);}finally{tp70SweepRunning=false;}},15000).unref?.();
+app.get('/api/tp70/service-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:!!globalThis.__tp65ClassicEngine,version:'0.70',schedulingVersion:'0.66',completionThreshold:.70,deliveryGrace:.30,staleHours:72,maxExtensions:2,liveExtensionCollections:false,serviceEngineLoaded:!!globalThis.__tp65ClassicEngine?.isLoaded()});});
+app.get('/api/tp70/service-review',requireAuth,async(req,res)=>{if(!['admin','risk_agent','finance_agent','accounts_agent','accounts','compliance_agent','compliance_officer'].includes(req.user.role))return res.status(403).json({error:'Staff only'});try{const e=globalThis.__tp65ClassicEngine;await e.load();e.prune();res.set('Cache-Control','no-store');res.json({ok:true,bookings:e.bookings.filter(b=>b.overrun70&&(['service_stale','service_resolution_review'].includes(String(b.status))||(b.overrun70.settlementReviewRequired&&!['completed','case_resolved','cancelled','refunded'].includes(String(b.status))))).map(b=>({id:b.id,transactionId:b.transactionId,status:b.status,originalPrice:b.overrun70.originalPrice,extraCharge:b.overrun70.extraCharge,discount:b.overrun70.discount,staleAt:b.overrun70.staleAt,resolveBy:b.overrun70.resolveBy,reviewDueAt:b.overrun70.reviewDueAt,reason:b.overrun70.reviewReason,extensions:b.overrun70.extensions,pending:b.overrun70.pending,financialSummary:globalThis.__tp71ExtensionSummary(b.overrun70),collectionRecords:[...b.overrun70.extensions,...(b.overrun70.pending?[b.overrun70.pending]:[])].filter(q=>q.collection).map(q=>({proposalId:q.id,status:q.status,collection:q.collection}))}))});}catch(err){res.status(503).json({error:'Service review queue unavailable'});}});
+
+app.get('/api/tp71/service-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:!!globalThis.__tp65ClassicEngine,version:'0.71',schedulingVersion:'0.66',completionThreshold:.70,deliveryGrace:.30,staleHours:72,maxExtensions:2,paymentMode:PAYMENTS_MODE,sandboxCurrency:String(process.env.MOMO_CURRENCY||'ZMW'),sandboxExtensionCollections:PAYMENTS_MODE==='mtn_sandbox'&&/^https:\/\/sandbox\.momodeveloper\.mtn\.com\/?$/i.test(String(process.env.MOMO_BASE_URL||''))&&dbEnabled(),liveExtensionCollections:false,adjustedSettlementExecution:false,serviceEngineLoaded:!!globalThis.__tp65ClassicEngine?.isLoaded()});});
