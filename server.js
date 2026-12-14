@@ -3440,6 +3440,31 @@ function tpItemArchiveBlockers(item) {
 }
 
 // -------- Items --------
+function tp72DeliveryError(delivery, operating, hasPin = true) {
+  const allowed = {on_site:['mobile','stationary_mobile'],provider_location:['stationary','stationary_mobile'],hybrid:['stationary_mobile'],remote:['stationary','mobile','stationary_mobile','virtual']};
+  if (!Object.prototype.hasOwnProperty.call(allowed, delivery)) return 'Choose where the service will be delivered.';
+  if (!['stationary','mobile','stationary_mobile','virtual'].includes(operating)) return ({on_site:'Choose Mobile or Stationary & mobile to travel to the client.',provider_location:'Choose Stationary or Stationary & mobile to serve at your premises.',hybrid:'Choose Stationary & mobile to serve at either location.',remote:'Choose your operating model. Online-only providers can select Virtual.'})[delivery];
+  if (!allowed[delivery].includes(operating)) return ({on_site:'Client-location services require Mobile or Stationary & mobile.',provider_location:'Provider-location services require Stationary or Stationary & mobile.',hybrid:'Either location requires Stationary & mobile.',remote:'Choose a supported operating model.'})[delivery];
+  if (['provider_location','hybrid'].includes(delivery) && !hasPin) return 'Set the GPS pin for the provider premises before accepting bookings.';
+  return '';
+}
+function tp72Pin(raw) {
+  if(!raw || typeof raw !== 'object' || raw.lat == null || raw.lng == null || String(raw.lat).trim()==='' || String(raw.lng).trim()==='') return null;
+  if(!['number','string'].includes(typeof raw.lat)||!['number','string'].includes(typeof raw.lng))return null;
+  const lat=Number(raw.lat),lng=Number(raw.lng);
+  if(!Number.isFinite(lat)||!Number.isFinite(lng)||Math.abs(lat)>90||Math.abs(lng)>180)return null;
+  const accuracy=raw.accuracy==null?null:Number(raw.accuracy);
+  return {lat,lng,accuracy:Number.isFinite(accuracy)?Math.max(0,Math.round(accuracy)):null,capturedAt:typeof raw.capturedAt==='string'&&Number.isFinite(Date.parse(raw.capturedAt))?new Date(raw.capturedAt).toISOString():nowIso(),source:'provider_gps'};
+}
+function tp72IsService(item){return String(item?.listingType||'').toLowerCase()==='service';}
+function tp72ListingIssue(item){return tp72IsService(item)?tp72DeliveryError(String(item.deliveryMode||''),String(item.operatingMode||''),!!tp72Pin(item.serviceLocationPin)):'';}
+function tp72CatalogueItem(item){
+  if(!tp72IsService(item))return item;
+  const out={...item,hasServiceLocationPin:!!tp72Pin(item.serviceLocationPin),serviceListingIssue:tp72ListingIssue(item)};
+  delete out.serviceLocationPin;
+  return out;
+}
+
 app.get("/api/items", (req, res) => {
   // Ensure images are served as /uploads files (not giant base64 blobs)
   items.forEach(migrateItemImagesInPlace);
@@ -3456,7 +3481,7 @@ app.get("/api/items", (req, res) => {
       delete out.serviceLocationPin; // exact pin is disclosed only through an authorised service agreement/booking
     }
     if (typeof globalThis.__tpServiceAvailabilityForItem === "function" && String(it.listingType || "").toLowerCase() === "service") out.serviceAvailability = globalThis.__tpServiceAvailabilityForItem(it);
-    return out;
+    return {...out,...(tp72IsService(it)?{hasServiceLocationPin:!!tp72Pin(it.serviceLocationPin),serviceListingIssue:tp72ListingIssue(it)}:{})};
   }));
 
   const lite = activeItems.map((it) => {
@@ -3478,7 +3503,7 @@ app.get("/api/items", (req, res) => {
     if (typeof globalThis.__tpServiceAvailabilityForItem === "function" && String(it.listingType || "").toLowerCase() === "service") {
       out.serviceAvailability = globalThis.__tpServiceAvailabilityForItem(it);
     }
-    return out;
+    return {...out,...(tp72IsService(it)?{hasServiceLocationPin:!!tp72Pin(it.serviceLocationPin),serviceListingIssue:tp72ListingIssue(it)}:{})};
   });
 
   res.json(lite);
@@ -3492,7 +3517,7 @@ app.get("/api/items/:id", (req, res) => {
 if (!it || it.archivedAt) return res.status(404).json({ error: "Item not found" });
   const out = { ...it };
   if (typeof globalThis.__tpServiceAvailabilityForItem === "function" && String(it.listingType || "").toLowerCase() === "service") out.serviceAvailability = globalThis.__tpServiceAvailabilityForItem(it);
-  res.json(out);
+  res.json(tp72CatalogueItem(out));
 });
 
 app.post("/api/items", requireAuth, async (req, res) => {
@@ -3571,22 +3596,13 @@ const cache = new Map();
   const serviceText = `${title || ""} ${details || ""} ${serviceCategory}`.toLowerCase();
   const serviceDeliveryMode = String(req.body.deliveryMode || "").trim().toLowerCase();
   const serviceOperatingMode = String(req.body.operatingMode || "").trim().toLowerCase();
-  const rawServicePin = req.body && req.body.serviceLocationPin && typeof req.body.serviceLocationPin === "object" ? req.body.serviceLocationPin : null;
-  const servicePinLat = rawServicePin ? Number(rawServicePin.lat) : NaN;
-  const servicePinLng = rawServicePin ? Number(rawServicePin.lng) : NaN;
-  const serviceLocationPin = Number.isFinite(servicePinLat) && Number.isFinite(servicePinLng) && servicePinLat >= -90 && servicePinLat <= 90 && servicePinLng >= -180 && servicePinLng <= 180
-    ? { lat:servicePinLat, lng:servicePinLng, accuracy:Number.isFinite(Number(rawServicePin.accuracy)) ? Math.max(0,Math.round(Number(rawServicePin.accuracy))) : null, capturedAt:nowIso(), source:"provider_gps" }
-    : null;
+  const serviceLocationPin = tp72Pin(req.body.serviceLocationPin);
   const prohibited = ["gambling","betting","casino","alcohol","tobacco","nicotine","weapon","firearm","adult service","sexual service","illegal drug","fake document","document forgery","hack account"];
   if (listingType === "service") {
     if (!serviceCategories.has(serviceCategory)) return res.status(400).json({ error: "Select an approved service category." });
     if (prohibited.some((term) => serviceText.includes(term))) return res.status(400).json({ error: "This service is not permitted on TutoPay." });
-    if (!["on_site","remote","provider_location","hybrid"].includes(serviceDeliveryMode)) return res.status(400).json({ error: "Select a valid service delivery method." });
-    if (!["stationary","mobile","stationary_mobile"].includes(serviceOperatingMode)) return res.status(400).json({ error: "Select whether the provider is stationary or mobile." });
-    if (serviceDeliveryMode === "on_site" && !["mobile","stationary_mobile"].includes(serviceOperatingMode)) return res.status(400).json({ error: "A service delivered at the client location requires a Mobile or Stationary & Mobile provider." });
-    if (serviceDeliveryMode === "provider_location" && !["stationary","stationary_mobile"].includes(serviceOperatingMode)) return res.status(400).json({ error: "A service delivered at the provider location requires a Stationary or Stationary & Mobile provider." });
-    const providerPinRequired = serviceDeliveryMode === "provider_location" || (serviceDeliveryMode === "hybrid" && ["stationary","stationary_mobile"].includes(serviceOperatingMode));
-    if (providerPinRequired && !serviceLocationPin) return res.status(400).json({ error: "Set the exact service-location GPS pin before listing a stationary/provider-location service. The exact pin is kept out of the public catalogue and is disclosed only through an authorised service booking." });
+    const listingIssue=tp72DeliveryError(serviceDeliveryMode,serviceOperatingMode,!!serviceLocationPin);
+    if(listingIssue)return res.status(400).json({error:listingIssue,code:'SERVICE_LISTING_INVALID'});
     if (!["per_hour","per_day","per_completion"].includes(String(req.body.chargeBasis || "").trim())) return res.status(400).json({ error: "Select the service charge basis." });
     if (!["solid","discount","negotiable"].includes(String(req.body.rateFlexibility || "").trim())) return res.status(400).json({ error: "Select the service rate terms." });
     if (!String(req.body.serviceArea || "").trim()) return res.status(400).json({ error: "Enter the service location or coverage area." });
@@ -4924,6 +4940,7 @@ app.post("/api/requests", requireAuth, (req, res) => {
   if (item && item.archivedAt) {
     return res.status(409).json({ error: "This listing has been archived and is no longer accepting new requests." });
   }
+  if(tp72ListingIssue(item))return res.status(409).json({error:"This service is temporarily unavailable while the provider corrects its delivery settings.",code:"SERVICE_LISTING_INVALID"});
   const resolvedToPhone = String((item && item.sellerPhone) || bodyToPhone || "").trim();
   const resolvedToLocal = tpAuthLocalPhone(resolvedToPhone) || resolvedToPhone;
   if (!resolvedToPhone) {
@@ -7717,7 +7734,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   const modeForMinutes = minutes => minutes <= 300 ? 'instant' : (minutes <= 1440 ? 'time_bound' : 'scheduled');
   const availabilityMode = item => modeForMinutes(serviceMinutes(item));
   function normalizeLocationPin(raw, source){
-    if(!raw || typeof raw !== 'object') return null;
+    if(!raw || typeof raw !== 'object'||raw.lat==null||raw.lng==null||String(raw.lat).trim()===''||String(raw.lng).trim()==='') return null;
     const lat=Number(raw.lat),lng=Number(raw.lng),accuracy=raw.accuracy==null?null:Number(raw.accuracy);
     if(!Number.isFinite(lat)||!Number.isFinite(lng)||lat < -90||lat > 90||lng < -180||lng > 180)return null;
     return {lat,lng,accuracy:Number.isFinite(accuracy)?Math.max(0,Math.round(accuracy)):null,capturedAt:clean(raw.capturedAt,80)||nowIso(),source:clean(source||raw.source,40)||'gps'};
@@ -8084,12 +8101,23 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       if(!b.actualStartedAt&&!b.startGraceEndsAt&&Number.isFinite(scheduledMs)){b.startGraceEndsAt=iso(scheduledMs+startGraceMs(b));changed=true;}
     }
     if(!b.turnaroundMinutes)b.turnaroundMinutes=Number(itemByCode(b.itemCode)?.turnaroundMinutes||0);
-    const fulfilmentItem=itemByCode(b.itemCode);const allowed=serviceFulfilmentCapabilities(fulfilmentItem);
-    if(!Array.isArray(b.allowedFulfilmentMethods)||JSON.stringify(b.allowedFulfilmentMethods)!==JSON.stringify(allowed)){b.allowedFulfilmentMethods=allowed;changed=true;}
+    const fulfilmentItem=itemByCode(b.itemCode);
+    const agreementTx=txFor(b);
+    const lockedFulfilment=!!b.paidAt||lower(agreementTx?.paymentStatus)==='paid'||['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','service_stale','service_resolution_review','provider_delivered','awaiting_rating','ready_for_release','completed','start_window_expired','provider_defaulted'].includes(lower(b.status));
     if(!b.availabilityMode){b.availabilityMode=availabilityMode(fulfilmentItem);changed=true;}
-    if(b.fulfilmentMethod&&!allowed.includes(lower(b.fulfilmentMethod))){b.fulfilmentMethod=null;b.fulfilmentLocation=null;b.fulfilmentSelectedBy=null;b.fulfilmentAgreedAt=null;changed=true;}
-    if(!b.fulfilmentMethod&&allowed.length===1){b.fulfilmentMethod=allowed[0];b.fulfilmentSelectedBy='system';b.fulfilmentAgreedAt=b.fulfilmentAgreedAt||b.agreedAt||nowIso();b.fulfilmentLocation=fulfilmentLocationFor(fulfilmentItem,b,b.fulfilmentMethod);changed=true;}
-    if(b.fulfilmentMethod&&!b.fulfilmentLocation){b.fulfilmentLocation=fulfilmentLocationFor(fulfilmentItem,b,b.fulfilmentMethod);changed=true;}
+    if(lockedFulfilment){
+      // Paid agreements must not be rewritten when their catalogue listing is corrected later.
+      if(!b.fulfilmentMethod&&agreementTx?.serviceFulfilmentMethod){b.fulfilmentMethod=agreementTx.serviceFulfilmentMethod;changed=true;}
+      if(!b.fulfilmentLocation&&agreementTx?.serviceFulfilmentLocation){b.fulfilmentLocation=agreementTx.serviceFulfilmentLocation;changed=true;}
+      if(!b.fulfilmentPin&&agreementTx?.serviceFulfilmentPin){b.fulfilmentPin=agreementTx.serviceFulfilmentPin;changed=true;}
+      if(!Array.isArray(b.allowedFulfilmentMethods)){b.allowedFulfilmentMethods=Array.isArray(agreementTx?.serviceAgreement?.allowedFulfilmentMethods)?agreementTx.serviceAgreement.allowedFulfilmentMethods.slice():b.fulfilmentMethod?[b.fulfilmentMethod]:[];changed=true;}
+    }else{
+      const allowed=serviceFulfilmentCapabilities(fulfilmentItem);
+      if(!Array.isArray(b.allowedFulfilmentMethods)||JSON.stringify(b.allowedFulfilmentMethods)!==JSON.stringify(allowed)){b.allowedFulfilmentMethods=allowed;changed=true;}
+      if(b.fulfilmentMethod&&!allowed.includes(lower(b.fulfilmentMethod))){b.fulfilmentMethod=null;b.fulfilmentLocation=null;b.fulfilmentPin=null;b.fulfilmentSelectedBy=null;b.fulfilmentAgreedAt=null;changed=true;}
+      if(!b.fulfilmentMethod&&allowed.length===1){b.fulfilmentMethod=allowed[0];b.fulfilmentSelectedBy='system';b.fulfilmentAgreedAt=b.fulfilmentAgreedAt||b.agreedAt||nowIso();b.fulfilmentLocation=fulfilmentLocationFor(fulfilmentItem,b,b.fulfilmentMethod);b.fulfilmentPin=fulfilmentPinFor(fulfilmentItem,b,b.fulfilmentMethod);changed=true;}
+      if(b.fulfilmentMethod&&!b.fulfilmentLocation){b.fulfilmentLocation=fulfilmentLocationFor(fulfilmentItem,b,b.fulfilmentMethod);changed=true;}
+    }
     if(!b.streamId){const d=ensureDefaultStream(b.providerPhone);b.streamId=d.id;b.streamName=d.name;changed=true;}
     if(changed){syncTx(b);persist('booking',b).catch(()=>{});}
   }
@@ -8359,7 +8387,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     const liveValid=rec.liveUntil&&Date.parse(rec.liveUntil)>Date.now();let status=mode;const gate=providerGateState(item.sellerPhone);
     if(gate.status==='suspended')status='suspended';else if(gate.status==='setup_required')status='setup_required';else if(gate.status==='no_active_streams')status='no_active_streams';else if(rec.paused)status='paused';else if(mode==='instant'&&!liveValid)status='offline';else if(mode==='instant'&&freeNow.length)status='live_green';else if(mode==='instant'&&active.length)status='live_amber';
     const rel=providerReliability(item.sellerPhone);const capacityUsed=eligible.reduce((sum,s)=>sum+committedForStream(s.id).length,0),capacityLimit=Math.max(1,eligible.length)*MAX_ACTIVE_PER_STREAM;
-    return {mode,status,statusReason:gate.reason||'',capacityUsed,capacityLimit,remainingSlots:Math.max(0,capacityLimit-capacityUsed),itemBookings:committedForItem(item.code||item.id).length,liveUntil:liveValid?rec.liveUntil:null,paused:!!rec.paused,
+    const listingIssue=tp72ListingIssue(item);if(listingIssue)status='listing_correction_required';
+    return {mode,status,statusReason:listingIssue||gate.reason||'',capacityUsed,capacityLimit,remainingSlots:Math.max(0,capacityLimit-capacityUsed),itemBookings:committedForItem(item.code||item.id).length,liveUntil:liveValid?rec.liveUntil:null,paused:!!rec.paused,
       pendingEnquiries:pendingQueue(item.sellerPhone).length,eligibleStreams:eligible.length,availableStreamsNow:freeNow.length,providerKind:providerKind(item.sellerPhone),
       reliabilityPoints:rel.points,reliabilityStars:rel.stars,reliabilityProvisional:rel.provisional,completedServices:rel.completedBookings,updatedAt:rec.updatedAt||null};
   }
@@ -8405,7 +8434,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   app.get('/api/services/:itemCode/availability',async(req,res)=>{await load().catch(()=>{});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});res.json({ok:true,itemCode:String(item.code),availability:snapshot(item)});});
   app.get('/api/services/:itemCode/location-pin',requireAuth,async(req,res)=>{await load().catch(()=>{});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});if(!providerOwns(req,item)&&req.user.role!=='admin')return res.status(403).json({error:'Only this service provider can view the exact service-location pin.'});const pin=providerLocationPin(item);res.json({ok:true,itemCode:String(item.code),hasPin:!!pin,pin});});
   app.post('/api/services/:itemCode/location-pin',requireAuth,async(req,res)=>{await load().catch(()=>{});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});if(!providerOwns(req,item)&&req.user.role!=='admin')return res.status(403).json({error:'Only this service provider can set the service-location pin.'});const pin=normalizeLocationPin(req.body&&req.body.pin,'provider_gps');if(!pin)return res.status(400).json({error:'A valid GPS pin is required.'});item.serviceLocationPin=pin;item.updatedAt=nowIso();try{await dbUpsertItem(item);}catch(_){}logAudit(req,'service_location_pin_updated',{itemCode:item.code,providerPhone:item.sellerPhone,accuracy:pin.accuracy});res.json({ok:true,itemCode:String(item.code),hasPin:true,pin});});
-  app.post('/api/services/:itemCode/availability',requireAuth,async(req,res)=>{await load().catch(()=>{});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});if(!providerOwns(req,item)&&req.user.role!=='admin')return res.status(403).json({error:'Only this service provider can change availability.'});const action=lower(req.body&&req.body.action),mode=availabilityMode(item),rec=availability.get(String(item.code))||{id:`service-availability:${item.code}`,itemCode:String(item.code),providerPhone:item.sellerPhone};if(action==='pause'){rec.paused=true;rec.liveUntil=null;}else if(action==='go_live'){if(mode!=='instant')return res.status(400).json({error:'Go live is only available for services lasting 15 minutes–5 hours.'});const hours=[1,2,4,8].includes(Number(req.body.liveHours))?Number(req.body.liveHours):2;rec.paused=false;rec.liveUntil=iso(Date.now()+hours*3600000);}else if(action==='resume')rec.paused=false;else return res.status(400).json({error:'Choose go_live, pause or resume.'});rec.updatedAt=nowIso();rec.updatedBy=req.user.phone;availability.set(String(item.code),rec);await persist('availability',rec);logAudit(req,'service_availability_updated',{itemCode:item.code,action,status:snapshot(item).status});res.json({ok:true,availability:snapshot(item)});});
+  app.post('/api/services/:itemCode/availability',requireAuth,async(req,res)=>{await load().catch(()=>{});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});if(!providerOwns(req,item)&&req.user.role!=='admin')return res.status(403).json({error:'Only this service provider can change availability.'});const action=lower(req.body&&req.body.action),mode=availabilityMode(item);if(['go_live','resume'].includes(action)&&tp72ListingIssue(item))return res.status(409).json({error:tp72ListingIssue(item),code:'SERVICE_LISTING_INVALID'});const rec=availability.get(String(item.code))||{id:`service-availability:${item.code}`,itemCode:String(item.code),providerPhone:item.sellerPhone};if(action==='pause'){rec.paused=true;rec.liveUntil=null;}else if(action==='go_live'){if(mode!=='instant')return res.status(400).json({error:'Go live is only available for services lasting 15 minutes–5 hours.'});const hours=[1,2,4,8].includes(Number(req.body.liveHours))?Number(req.body.liveHours):2;rec.paused=false;rec.liveUntil=iso(Date.now()+hours*3600000);}else if(action==='resume')rec.paused=false;else return res.status(400).json({error:'Choose go_live, pause or resume.'});rec.updatedAt=nowIso();rec.updatedBy=req.user.phone;availability.set(String(item.code),rec);await persist('availability',rec);logAudit(req,'service_availability_updated',{itemCode:item.code,action,status:snapshot(item).status});res.json({ok:true,availability:snapshot(item)});});
 
   app.get('/api/services/streams',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();const providerPhone=req.user.role==='admin'&&req.query.providerPhone?String(req.query.providerPhone):String(req.user.phone);if(req.user.role!=='admin'&&String(providerPhone)!==String(req.user.phone))return res.status(403).json({error:'Not allowed.'});let ss=providerStreams(providerPhone,{includeInactive:true});const item=req.query.itemCode?itemByCode(req.query.itemCode):null;if(item&&String(item.sellerPhone)!==String(providerPhone))return res.status(403).json({error:'Listing does not belong to this provider.'});const startAt=clean(req.query.startAt,80),duration=Number(req.query.durationMinutes||((req.query.durationHours||serviceHours(item)||1)*60)),turnaround=Number(req.query.turnaroundMinutes||item?.turnaroundMinutes||0);const eligibleIds=item?new Set(eligibleStreams(item,{includeInactive:true}).map(s=>String(s.id))):null;
     const rows=ss.map(s=>{const score=streamScore(s),check=startAt?streamCanTake(s,startAt,duration,turnaround,null):{ok:s.active!==false&&!s.suspended&&streamIdentityComplete(s),reason:streamIdentityComplete(s)?'':'Staff identity number required'};return{...s,staffPhone:undefined,staffIdentityKey:undefined,staffPhoneMasked:maskStaffPhone(s.staffPhone),identityComplete:streamIdentityComplete(s),scorePoints:score.points,stars:score.stars,provisional:score.provisional,eligibleForItem:eligibleIds?eligibleIds.has(String(s.id)):true,availableForSlot:!!check.ok,availabilityReason:check.ok?'Available':check.reason,activePaidBookings:committedForStream(s.id).length};});res.json({ok:true,providerPhone,providerKind:providerKind(providerPhone),multiStreamEnabled:multiStreamEnabled(providerPhone),reliability:providerReliability(providerPhone),streams:rows});});
@@ -8451,7 +8480,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
 
   app.get('/api/services/bookings',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();let mine;if(req.user.role==='admin')mine=bookings;else if(req.user.role==='seller'){const visible=new Set(pendingQueue(req.user.phone).slice(0,3).map(b=>String(b.id)));mine=bookings.filter(b=>tpRequestPhoneMatches(b.providerPhone,req.user.phone)&&(lower(b.status)!==PENDING||visible.has(String(b.id))));}else mine=bookings.filter(b=>tpRequestPhoneMatches(b.buyerPhone,req.user.phone));const output=mine.map(b=>{const s=streamById(b.streamId);const score=s?streamScore(s):null;const now=Date.now(),eligibleAt=Date.parse(b.completionEligibleAt||'');return{...b,serviceWorkflowStatus:b.status,workflowStatus:b.status,queuePosition:lower(b.status)===PENDING?queuePosition(b):null,deliveryEligible:['in_progress','completion_overdue','service_stale'].includes(lower(b.status))&&Number.isFinite(eligibleAt)&&now>=eligibleAt,stream:s?{id:s.id,name:s.name,roleLabel:s.roleLabel,avatarUrl:s.avatarUrl,stars:score.stars,scorePoints:score.points,provisional:score.provisional}:null};});const ordered=output.sort((a,b)=>{if(req.user.role==='seller'){const ap=lower(a.status)===PENDING,bp=lower(b.status)===PENDING;if(ap!==bp)return ap?-1:1;if(ap&&bp)return queueStableCompare(a,b);}return Date.parse(b.updatedAt||b.createdAt)-Date.parse(a.updatedAt||a.createdAt);});res.json({ok:true,bookings:ordered.slice(0,250)});});
 
-  app.post('/api/services/:itemCode/bookings',requireAuth,async(req,res)=>{try{await load();}catch(e){return res.status(503).json({error:'Could not load service scheduling. Please retry.'});}prune();if(req.user.role!=='buyer'&&req.user.role!=='admin')return res.status(403).json({error:'Only buyers can request a service booking.'});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});const state=snapshot(item);if(['paused','offline','suspended','setup_required','no_active_streams'].includes(state.status))return res.status(409).json({error:state.status==='paused'?'This service is paused.':state.status==='suspended'?'This provider is temporarily unavailable because service privileges are suspended.':state.status==='setup_required'?'This provider must complete staff/service-stream setup before taking bookings.':state.status==='no_active_streams'?'This provider currently has no active service staff available.':'This instant service is not live.'});const neededAt=normalizeServiceDate(req.body&&req.body.neededAt),location=clean(req.body&&req.body.location,180),scope=clean(req.body&&req.body.scope,600),clientLocationPin=normalizeLocationPin(req.body&&(req.body.serviceLocationPin||req.body.clientLocationPin),'client_gps');if(!neededAt||!Number.isFinite(serviceDateMs(neededAt))||!location||scope.length<10)return res.status(400).json({error:'Required time, location and a clear service description are required.'});const allowedFulfilmentMethods=serviceFulfilmentCapabilities(item);if(!allowedFulfilmentMethods.length)return res.status(409).json({error:'This service listing has incompatible delivery and operating settings. The provider must correct the listing before taking bookings.'});const tp65Reschedule=globalThis.__tp65RescheduleCheck?globalThis.__tp65RescheduleCheck(req,item,neededAt):{ok:true};if(tp65Reschedule.error)return res.status(tp65Reschedule.code||409).json({error:tp65Reschedule.error});const b={id:uuid(),itemCode:String(item.code),itemTitle:item.title,buyerPhone:req.user.phone,providerPhone:item.sellerPhone,neededAt,location,scope,clientLocationPin,durationMinutes:serviceMinutes(item),durationHours:serviceMinutes(item)/60,requestedDurationMinutes:serviceMinutes(item),turnaroundMinutes:Number(item.turnaroundMinutes||0),availabilityMode:availabilityMode(item),allowedFulfilmentMethods,fulfilmentMethod:allowedFulfilmentMethods.length===1?allowedFulfilmentMethods[0]:null,fulfilmentLocation:allowedFulfilmentMethods.length===1?fulfilmentLocationFor(item,{location},allowedFulfilmentMethods[0]):null,fulfilmentPin:allowedFulfilmentMethods.length===1?fulfilmentPinFor(item,{location,clientLocationPin},allowedFulfilmentMethods[0]):null,fulfilmentSelectedBy:allowedFulfilmentMethods.length===1?'system':null,fulfilmentAgreedAt:null,status:PENDING,queueSequence:nextProviderQueueSequence(item.sellerPhone),reservationExpiresAt:null,createdAt:nowIso(),updatedAt:nowIso(),reviewWindowStartedAt:null,responseDueAt:null,timedOutAt:null,proposedStartAt:null,agreedPrice:null,providerNote:'',streamId:null,streamName:null,history:[{at:nowIso(),actor:'buyer',action:'booking_requested'}]};if(tp65Reschedule.parent){b.rescheduledFromBookingId=String(tp65Reschedule.parent.serviceBookingId||tp65Reschedule.parent.id);} saveRequestForBooking(b,item);bookings.push(b);await persist('booking',b);if(tp65Reschedule.parent)await globalThis.__tp65RescheduleFinish(tp65Reschedule.parent,b);prune();logAudit(req,'service_booking_requested',{bookingId:b.id,itemCode:item.code,providerPhone:item.sellerPhone});b.queuePosition=queuePosition(b);res.status(201).json({ok:true,booking:b,availability:snapshot(item)});});
+  app.post('/api/services/:itemCode/bookings',requireAuth,async(req,res)=>{try{await load();}catch(e){return res.status(503).json({error:'Could not load service scheduling. Please retry.'});}prune();if(req.user.role!=='buyer'&&req.user.role!=='admin')return res.status(403).json({error:'Only buyers can request a service booking.'});const item=itemByCode(req.params.itemCode);if(!isService(item)||item.archivedAt)return res.status(404).json({error:'Service listing not found.'});if(tpRequestPhoneMatches(req.user.phone,item.sellerPhone))return res.status(400).json({error:'You cannot request your own service.'});if(tp72ListingIssue(item))return res.status(409).json({error:'This service is temporarily unavailable while the provider corrects its delivery settings.',code:'SERVICE_LISTING_INVALID'});const state=snapshot(item);if(['paused','offline','suspended','setup_required','no_active_streams'].includes(state.status))return res.status(409).json({error:state.status==='paused'?'This service is paused.':state.status==='suspended'?'This provider is temporarily unavailable because service privileges are suspended.':state.status==='setup_required'?'This provider must complete staff/service-stream setup before taking bookings.':state.status==='no_active_streams'?'This provider currently has no active service staff available.':'This instant service is not live.'});const neededAt=normalizeServiceDate(req.body&&req.body.neededAt),location=clean(req.body&&req.body.location,180),scope=clean(req.body&&req.body.scope,600),clientLocationPin=normalizeLocationPin(req.body&&(req.body.serviceLocationPin||req.body.clientLocationPin),'client_gps');if(!neededAt||!Number.isFinite(serviceDateMs(neededAt))||!location||scope.length<10)return res.status(400).json({error:'Required time, location and a clear service description are required.'});const allowedFulfilmentMethods=serviceFulfilmentCapabilities(item);if(!allowedFulfilmentMethods.length)return res.status(409).json({error:'This service listing has incompatible delivery and operating settings. The provider must correct the listing before taking bookings.'});const tp65Reschedule=globalThis.__tp65RescheduleCheck?globalThis.__tp65RescheduleCheck(req,item,neededAt):{ok:true};if(tp65Reschedule.error)return res.status(tp65Reschedule.code||409).json({error:tp65Reschedule.error});const b={id:uuid(),itemCode:String(item.code),itemTitle:item.title,buyerPhone:req.user.phone,providerPhone:item.sellerPhone,neededAt,location,scope,clientLocationPin,durationMinutes:serviceMinutes(item),durationHours:serviceMinutes(item)/60,requestedDurationMinutes:serviceMinutes(item),turnaroundMinutes:Number(item.turnaroundMinutes||0),availabilityMode:availabilityMode(item),allowedFulfilmentMethods,fulfilmentMethod:allowedFulfilmentMethods.length===1?allowedFulfilmentMethods[0]:null,fulfilmentLocation:allowedFulfilmentMethods.length===1?fulfilmentLocationFor(item,{location},allowedFulfilmentMethods[0]):null,fulfilmentPin:allowedFulfilmentMethods.length===1?fulfilmentPinFor(item,{location,clientLocationPin},allowedFulfilmentMethods[0]):null,fulfilmentSelectedBy:allowedFulfilmentMethods.length===1?'system':null,fulfilmentAgreedAt:null,status:PENDING,queueSequence:nextProviderQueueSequence(item.sellerPhone),reservationExpiresAt:null,createdAt:nowIso(),updatedAt:nowIso(),reviewWindowStartedAt:null,responseDueAt:null,timedOutAt:null,proposedStartAt:null,agreedPrice:null,providerNote:'',streamId:null,streamName:null,history:[{at:nowIso(),actor:'buyer',action:'booking_requested'}]};if(tp65Reschedule.parent){b.rescheduledFromBookingId=String(tp65Reschedule.parent.serviceBookingId||tp65Reschedule.parent.id);} saveRequestForBooking(b,item);bookings.push(b);await persist('booking',b);if(tp65Reschedule.parent)await globalThis.__tp65RescheduleFinish(tp65Reschedule.parent,b);prune();logAudit(req,'service_booking_requested',{bookingId:b.id,itemCode:item.code,providerPhone:item.sellerPhone});b.queuePosition=queuePosition(b);res.status(201).json({ok:true,booking:b,availability:snapshot(item)});});
 
   app.post('/api/services/bookings/:id/respond',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(!b)return res.status(404).json({error:'Booking not found.'});const item=itemByCode(b.itemCode);if(!tpRequestPhoneMatches(req.user.phone,b.providerPhone)&&req.user.role!=='admin')return res.status(403).json({error:'Only the service provider can respond.'});if(lower(b.status)!==PENDING)return res.status(409).json({error:'This enquiry is no longer awaiting a provider response.'});if(queuePosition(b)>3)return res.status(409).json({error:'Only the first three enquiries in the provider queue can be reviewed.'});const action=lower(req.body&&req.body.action),note=clean(req.body&&req.body.note,300);if(action==='decline'){if(note.length<3)return res.status(400).json({error:'Enter a clear reason for declining.'});b.status='declined';b.providerNote=note;updateLinkedRequest(b,'decline');}else if(action==='accept'||action==='revise'){const startAt=normalizeServiceDate(req.body&&req.body.proposedStartAt),price=Number(req.body&&req.body.agreedPrice);if(!startAt||!Number.isFinite(serviceDateMs(startAt))||serviceDateMs(startAt)<=Date.now())return res.status(400).json({error:'Choose a valid future service date and time.'});const startPolicy=initialStartAdjustmentPolicy(b,startAt);if(!startPolicy.withinLimit)return res.status(400).json({error:`The provider may adjust the client's requested start time by no more than ${startPolicy.maxAdjustmentMinutes} minute(s), which is 20% of the ${startPolicy.baselineDurationMinutes}-minute service duration originally requested, capped at 60 minutes. Choose a time between ${startPolicy.minStartAt} and ${startPolicy.maxStartAt}, or decline and ask the client to submit a new time request.`});if(!Number.isFinite(price)||price<=0)return res.status(400).json({error:'Enter a valid service price greater than zero.'});if(note.length<3)return res.status(400).json({error:'Enter a short message for the potential client.'});b.proposedStartAt=startAt;b.startAdjustmentMinutes=startPolicy.adjustmentMinutes;b.startAdjustmentLimitMinutes=startPolicy.maxAdjustmentMinutes;b.agreedPrice=price;b.providerNote=note;const proposedDurationMinutes=Number(req.body&&req.body.durationMinutes||((req.body&&req.body.durationHours||b.durationHours||serviceHours(item))*60));if(!Number.isFinite(proposedDurationMinutes)||proposedDurationMinutes<15||proposedDurationMinutes>43200)return res.status(400).json({error:'Estimated service duration must be between 15 minutes and 30 days.'});b.durationMinutes=Math.round(proposedDurationMinutes);b.durationHours=b.durationMinutes/60;b.availabilityMode=modeForMinutes(b.durationMinutes);b.allowedFulfilmentMethods=serviceFulfilmentCapabilities(item);if(!b.allowedFulfilmentMethods.length)return res.status(409).json({error:'This listing has no valid service fulfilment method. Correct the service delivery/operating settings first.'});if(b.fulfilmentMethod&&!b.allowedFulfilmentMethods.includes(lower(b.fulfilmentMethod))){b.fulfilmentMethod=null;b.fulfilmentLocation=null;b.fulfilmentSelectedBy=null;b.fulfilmentAgreedAt=null;}if(!b.fulfilmentMethod&&b.allowedFulfilmentMethods.length===1){b.fulfilmentMethod=b.allowedFulfilmentMethods[0];b.fulfilmentSelectedBy='system';b.fulfilmentLocation=fulfilmentLocationFor(item,b,b.fulfilmentMethod);b.fulfilmentPin=fulfilmentPinFor(item,b,b.fulfilmentMethod);}const chosen=selectStreamForBooking(item,b,clean(req.body&&req.body.streamId,120));if(chosen.error)return res.status(409).json({error:chosen.error});b.streamId=chosen.stream.id;b.streamName=chosen.stream.name;b.status='awaiting_buyer';b.reservationExpiresAt=null;updateLinkedRequest(b,'proposal');}else return res.status(400).json({error:'Choose accept, revise or decline.'});b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'provider',action,note:b.providerNote,streamId:b.streamId||null,requestedStartAt:b.neededAt||null,proposedStartAt:b.proposedStartAt||null,startAdjustmentMinutes:b.startAdjustmentMinutes||0,startAdjustmentLimitMinutes:b.startAdjustmentLimitMinutes||initialStartAdjustmentPolicy(b,b.proposedStartAt||b.neededAt).maxAdjustmentMinutes});await persist('booking',b);res.json({ok:true,booking:b,availability:snapshot(item)});});
 
@@ -13926,10 +13955,10 @@ try {
         const q = await _pgPool.query('SELECT data FROM tutopay_items ORDER BY updated_at ASC');
         const rows = (q.rows || []).map(r => r.data).filter(Boolean);
         rows.forEach(tp23SyncMemory);
-        return res.json(full ? rows : rows.map(TP23_LITE));
+        return res.json((full ? rows : rows.map(TP23_LITE)).map(tp72CatalogueItem));
       }
       const rows = Array.isArray(items) ? items : [];
-      return res.json(full ? rows : rows.map(TP23_LITE));
+      return res.json((full ? rows : rows.map(TP23_LITE)).map(tp72CatalogueItem));
     } catch (err) {
       console.error('[TP23] items-live failed:', err && err.message ? err.message : err);
       return res.status(500).json({ error: 'Could not load authoritative catalogue.' });
@@ -14016,7 +14045,7 @@ try {
   const tp24DbReady=()=>typeof dbEnabled==='function'&&dbEnabled()&&typeof _pgPool!=='undefined'&&_pgPool;
   async function tp24GetItem(key){key=String(key||'').trim();if(tp24DbReady()){const q=await _pgPool.query('SELECT data FROM tutopay_items WHERE id=$1 OR code=$1 ORDER BY updated_at DESC LIMIT 1',[key]);if(q.rows&&q.rows.length)return q.rows[0].data||null}try{return(Array.isArray(items)?items:[]).find(x=>String(x.id||'')===key||String(x.code||'')===key)||null}catch(_){return null}}
   function tp24SyncMemory(saved){try{if(!saved||!Array.isArray(items))return;const i=items.findIndex(x=>String(x.id||'')===String(saved.id||'')||String(x.code||'')===String(saved.code||''));if(i>=0)items[i]={...items[i],...saved};else items.push(saved)}catch(_){}}
-  function tp24Lite(it){const out={...(it||{})},urls=Array.isArray(out.imageUrls)?out.imageUrls:(out.imageUrl?[out.imageUrl]:[]),thumb=urls[0]||null;out.imageUrl=(typeof thumb==='string'&&thumb.startsWith('data:')&&thumb.length>2000)?null:thumb;out.imageCount=urls.length;delete out.imageUrls;try{if(typeof globalThis.__tpServiceAvailabilityForItem==='function'&&String(out.listingType||'').toLowerCase()==='service')out.serviceAvailability=globalThis.__tpServiceAvailabilityForItem(it)}catch(_){}return out}
+  function tp24Lite(it){const out={...(it||{})},urls=Array.isArray(out.imageUrls)?out.imageUrls:(out.imageUrl?[out.imageUrl]:[]),thumb=urls[0]||null;out.imageUrl=(typeof thumb==='string'&&thumb.startsWith('data:')&&thumb.length>2000)?null:thumb;out.imageCount=urls.length;delete out.imageUrls;try{if(typeof globalThis.__tpServiceAvailabilityForItem==='function'&&String(out.listingType||'').toLowerCase()==='service')out.serviceAvailability=globalThis.__tpServiceAvailabilityForItem(it)}catch(_){}return tp72CatalogueItem(out)}
 
   app.get('/api/tp24/health',(req,res)=>res.json({ok:true,version:TP24_VERSION,db:!!tp24DbReady(),at:new Date().toISOString()}));
 
@@ -14062,9 +14091,9 @@ try {
     try{
       if (dbEnabled() && _pgPool){
         const r=await _pgPool.query('SELECT data FROM tutopay_items ORDER BY updated_at DESC');
-        return res.json((r.rows||[]).map(x=>x.data).filter(Boolean));
+        return res.json((r.rows||[]).map(x=>x.data).filter(Boolean).map(tp72CatalogueItem));
       }
-      return res.json(Array.isArray(items)?items:[]);
+      return res.json((Array.isArray(items)?items:[]).map(tp72CatalogueItem));
     }catch(e){
       console.error('[tp25 items] read failed',e);
       return res.status(500).json({error:'Could not load catalogue from the authoritative store.'});
@@ -14270,8 +14299,9 @@ try {
       if (!title) return res.status(400).json({ error: 'Enter the service title.' });
       if (!Number.isFinite(price) || price <= 0) return res.status(400).json({ error: 'Enter a valid starting charge.' });
       if (!TP54_SERVICE_CATEGORIES.has(serviceCategory)) return res.status(400).json({ error: 'Choose a valid service category.' });
-      if (!['on_site', 'remote', 'provider_location', 'hybrid'].includes(deliveryMode)) return res.status(400).json({ error: 'Choose a valid service delivery method.' });
-      if (!['stationary', 'mobile', 'stationary_mobile'].includes(operatingMode)) return res.status(400).json({ error: 'Choose a valid provider movement type.' });
+      const serviceLocationPin=tp72Pin(body.serviceLocationPin);
+      const listingIssue=tp72DeliveryError(deliveryMode,operatingMode,!!serviceLocationPin);
+      if(listingIssue)return res.status(400).json({error:listingIssue,code:'SERVICE_LISTING_INVALID'});
       if (!['per_hour', 'per_day', 'per_completion'].includes(chargeBasis)) return res.status(400).json({ error: 'Choose a valid charge basis.' });
       if (!['solid', 'discount', 'negotiable'].includes(rateFlexibility)) return res.status(400).json({ error: 'Choose valid service rate terms.' });
       if (rateFlexibility === 'discount' && (!Number.isFinite(serviceDiscountValue) || serviceDiscountValue <= 0 || serviceDiscountValue > 95)) {
@@ -14323,6 +14353,7 @@ try {
         serviceCategory,
         deliveryMode,
         operatingMode,
+        serviceLocationPin,
         serviceArea,
         chargeBasis,
         rateFlexibility,
@@ -14376,11 +14407,12 @@ try {
 
       items.push(item);
       try { if (typeof dbUpsertItem === 'function') await dbUpsertItem(item); } catch (e) {
+        const failedIndex=items.indexOf(item);if(failedIndex>=0)items.splice(failedIndex,1);
         console.error('[tp54] dbUpsertItem failed:', e && e.message ? e.message : e);
         return res.status(500).json({ error: 'Service listing could not be persisted.' });
       }
       try { if (typeof logAudit === 'function') logAudit(req, 'service_listing_created_v054', { itemId: item.id, itemCode: item.code, serviceCategory, availabilityMode, rateFlexibility }); } catch (_) {}
-      return res.status(201).json(item);
+      return res.status(201).json(tp72CatalogueItem(item));
     } catch (err) {
       console.error('[tp54] service listing error:', err);
       return res.status(500).json({ error: 'Service listing creation failed.' });
@@ -14595,7 +14627,8 @@ try {
     const role = tp55Role(req);
     if (!['buyer','admin'].includes(role)) return res.status(403).json({error:'Only buyers can request a service.'});
     const item = tp55Item(req.params.itemCode);
-    if (!tp55IsService(item)) return res.status(404).json({error:'Service listing not found.'});
+    if (!tp55IsService(item)||item.archivedAt) return res.status(404).json({error:'Service listing not found.'});
+    if(tp72ListingIssue(item))return res.status(409).json({error:'This service is temporarily unavailable while the provider corrects its delivery settings.',code:'SERVICE_LISTING_INVALID'});
     if (role !== 'admin' && String(req.user.phone) === String(item.sellerPhone)) return res.status(400).json({error:'You cannot request your own service listing.'});
     tp55RefreshAvailability(item);
     const av = item.serviceAvailability || {}, mode = tp55AvailabilityMode(item), st = String(av.status || '').toLowerCase();
@@ -15772,6 +15805,7 @@ try {
     if(!Number.isFinite(when)||when<=now)return {available:false,kind:'invalid_time',message:'Choose a future service date and time.'};
     const minutes=scheduleDuration(item,parent),turnaround=Math.max(0,Number(item.turnaroundMinutes||0)||0);
     const base={requestedAt:iso(when),durationMinutes:minutes,turnaroundMinutes:turnaround,checkedAt:iso(now),nextAvailableAt:null,available:false};
+    if(tp72ListingIssue(item)||item.archivedAt)return {...base,kind:'unavailable',message:'This listing is temporarily unavailable while its delivery settings are corrected.'};
     const a=e.snapshot(item)||{};
     if(scheduleBlockedStates.has(lower(a.status)))return {...base,kind:'unavailable',message:'This service is currently '+String(a.status).replaceAll('_',' ')+'. Try again when the provider is available.'};
     const streams=e.eligibleStreams(item),duration=e.usesMinutes?minutes:minutes/60;
@@ -15854,7 +15888,7 @@ globalThis.__tp68DeliveryView=(t,readError=false)=>{
   const e=globalThis.__tp65ClassicEngine, now=Date.now();
   const b=e?.bookings.find(x=>String(x.id)===String(t.serviceBookingId));
   const st=low(t.status), pay=low(t.paymentStatus);
-  const result={version:'0.71',serverNow:new Date(now).toISOString(),state:b?low(b.status):low(t.serviceFulfilmentStatus),bookingId:t.serviceBookingId,blockedReason:null,verified:false};
+  const result={version:'0.72',serverNow:new Date(now).toISOString(),state:b?low(b.status):low(t.serviceFulfilmentStatus),bookingId:t.serviceBookingId,blockedReason:null,verified:false};
   if(readError||!e?.isLoaded()||!b){result.blockedReason='Service schedule could not be verified. Refresh or contact support; do not pay again.';return result;}
   if(String(b.transactionId||'')!==String(t.id)||!tpRequestPhoneMatches(b.buyerPhone,t.fromPhone)||!tpRequestPhoneMatches(b.providerPhone,t.toPhone)){result.blockedReason='Service booking and payment link do not match. Contact support.';return result;}
   Object.assign(result,{startAt:b.proposedStartAt||b.neededAt||null,graceEndsAt:b.startGraceEndsAt||null,providerStartDeadline:b.providerStartDeadline||null,startedAt:b.actualStartedAt||null,completionEligibleAt:b.completionEligibleAt||null,expectedCompletionAt:b.expectedCompletionAt||null,providerDeliveredAt:b.providerDeliveredAt||null,buyerReviewDueAt:b.buyerReviewDueAt||null,clientRatingSubmittedAt:b.clientRatingSubmittedAt||null,proposedRescheduleAt:b.proposedRescheduleAt||null});
@@ -15884,3 +15918,39 @@ app.get('/api/tp70/service-health',(req,res)=>{res.set('Cache-Control','no-store
 app.get('/api/tp70/service-review',requireAuth,async(req,res)=>{if(!['admin','risk_agent','finance_agent','accounts_agent','accounts','compliance_agent','compliance_officer'].includes(req.user.role))return res.status(403).json({error:'Staff only'});try{const e=globalThis.__tp65ClassicEngine;await e.load();e.prune();res.set('Cache-Control','no-store');res.json({ok:true,bookings:e.bookings.filter(b=>b.overrun70&&(['service_stale','service_resolution_review'].includes(String(b.status))||(b.overrun70.settlementReviewRequired&&!['completed','case_resolved','cancelled','refunded'].includes(String(b.status))))).map(b=>({id:b.id,transactionId:b.transactionId,status:b.status,originalPrice:b.overrun70.originalPrice,extraCharge:b.overrun70.extraCharge,discount:b.overrun70.discount,staleAt:b.overrun70.staleAt,resolveBy:b.overrun70.resolveBy,reviewDueAt:b.overrun70.reviewDueAt,reason:b.overrun70.reviewReason,extensions:b.overrun70.extensions,pending:b.overrun70.pending,financialSummary:globalThis.__tp71ExtensionSummary(b.overrun70),collectionRecords:[...b.overrun70.extensions,...(b.overrun70.pending?[b.overrun70.pending]:[])].filter(q=>q.collection).map(q=>({proposalId:q.id,status:q.status,collection:q.collection}))}))});}catch(err){res.status(503).json({error:'Service review queue unavailable'});}});
 
 app.get('/api/tp71/service-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:!!globalThis.__tp65ClassicEngine,version:'0.71',schedulingVersion:'0.66',completionThreshold:.70,deliveryGrace:.30,staleHours:72,maxExtensions:2,paymentMode:PAYMENTS_MODE,sandboxCurrency:String(process.env.MOMO_CURRENCY||'ZMW'),sandboxExtensionCollections:PAYMENTS_MODE==='mtn_sandbox'&&/^https:\/\/sandbox\.momodeveloper\.mtn\.com\/?$/i.test(String(process.env.MOMO_BASE_URL||''))&&dbEnabled(),liveExtensionCollections:false,adjustedSettlementExecution:false,serviceEngineLoaded:!!globalThis.__tp65ClassicEngine?.isLoaded()});});
+
+
+// v0.72 — correction of service delivery configuration only.
+app.get('/api/tp72/listing-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:true,version:'0.72',serviceEngineVersion:'0.71',deliveryCompatibility:true,existingListingCorrection:true,privatePremisesPin:true});});
+app.patch('/api/tp72/services/:id/delivery',requireAuth,async(req,res)=>{
+  try{
+    if(!['seller','service_provider','admin'].includes(String(req.user.role||'')))return res.status(403).json({error:'Service provider access required.'});
+    const key=String(req.params.id||'');
+    const e=globalThis.__tp65ClassicEngine;if(!e)return res.status(503).json({error:'Service engine unavailable.'});
+    await e.load();
+    let item;
+    if(dbEnabled()){
+      const r=await _pgPool.query('SELECT data FROM tutopay_items WHERE id=$1 OR code=$1 ORDER BY updated_at DESC LIMIT 1',[key]);item=r.rows?.[0]?.data;
+    }else item=items.find(x=>String(x.id)===key||String(x.code)===key);
+    if(!tp72IsService(item)||item.archivedAt)return res.status(404).json({error:'Service listing not found.'});
+    if(req.user.role!=='admin'&&!tpRequestPhoneMatches(req.user.phone,item.sellerPhone))return res.status(403).json({error:'You can only correct your own service listings.'});
+    const body=req.body||{},deliveryMode=String(body.deliveryMode||'').trim(),operatingMode=String(body.operatingMode||'').trim();
+    const needsPin=['provider_location','hybrid'].includes(deliveryMode);
+    const pin=needsPin?(Object.prototype.hasOwnProperty.call(body,'serviceLocationPin')?tp72Pin(body.serviceLocationPin):tp72Pin(item.serviceLocationPin)):null;
+    const issue=tp72DeliveryError(deliveryMode,operatingMode,!!pin);if(issue)return res.status(400).json({error:issue,code:'SERVICE_LISTING_INVALID'});
+    const changed=deliveryMode!==item.deliveryMode||operatingMode!==item.operatingMode||(needsPin&&Object.prototype.hasOwnProperty.call(body,'serviceLocationPin'));
+    // Don't change a valid advertised configuration while unfinalized agreements are being negotiated.
+    // A previously invalid listing can be repaired; existing paid agreements use their own stored fulfilment data.
+    if(changed&&e.bookings.some(b=>String(b.itemCode)===String(item.code)&&(['agreement_ready','payment_pending','awaiting_payment','fulfilment_pending','awaiting_fulfilment','awaiting_client_fulfilment','reschedule_required_payment'].includes(String(b.status||'').toLowerCase())||(!tp72ListingIssue(item)&&['pending','pending_provider','awaiting_buyer'].includes(String(b.status||'').toLowerCase())))))return res.status(409).json({error:'Resolve current unpaid service agreements before changing delivery settings. Existing paid services retain their own terms.'});
+    const patch={deliveryMode,operatingMode,serviceLocationPin:pin,updatedAt:nowIso()};
+    let saved={...item,...patch};
+    if(dbEnabled()){
+      // Merge only these fields; optimistic comparison prevents concurrent delivery edits overwriting each other.
+      const r=await _pgPool.query(`UPDATE tutopay_items SET data=data || $2::jsonb,updated_at=NOW() WHERE id=$1 AND COALESCE(data->>'deliveryMode','')=$3 AND COALESCE(data->>'operatingMode','')=$4 AND COALESCE(data->'serviceLocationPin','null'::jsonb)=$5::jsonb AND COALESCE(data->>'archivedAt','')='' RETURNING data`,[String(item.id),JSON.stringify(patch),String(item.deliveryMode||''),String(item.operatingMode||''),JSON.stringify(item.serviceLocationPin??null)]);
+      if(!r.rows?.length)return res.status(409).json({error:'The listing changed. Refresh and try again.'});saved=r.rows[0].data;
+    }
+    const index=items.findIndex(x=>String(x.id)===String(saved.id));if(index>=0)Object.assign(items[index],saved);else items.push(saved);
+    try{logAudit(req,'service_delivery_settings_corrected_v072',{itemCode:saved.code,deliveryMode,operatingMode,hasPin:!!pin});}catch(_){}
+    return res.json({ok:true,item:tp72CatalogueItem(saved)});
+  }catch(err){console.error('[tp72] listing correction failed',err.message);return res.status(503).json({error:'Could not save service delivery settings. Please retry.'});}
+});
