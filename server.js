@@ -7826,7 +7826,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       roleLabel: providerKind(p)==='company' ? 'Primary service stream' : 'Service provider',
       avatarUrl: prof.selfieUrl || prof.selfieDataUrl || prof.logoUrl || prof.logoDataUrl || '',
       staffPhone:defaultPhone, staffIdentityKey:staffIdentityKey(defaultPhone)||`account:${p}`,
-      active:!multiStreamEnabled(p), suspended:false, concurrentCapacity:1, scorePoints:DEFAULT_SCORE_POINTS,
+      active:true, suspended:false, concurrentCapacity:1, scorePoints:DEFAULT_SCORE_POINTS,
       completedBookings:0, defaultCount:0, recentOutcomes:[], createdAt:nowIso(), updatedAt:nowIso(),
       isDefault:true, history:[{at:nowIso(),actor:'system',action:'default_stream_created'}]
     };
@@ -7834,7 +7834,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   }
   function providerStreams(phone,{includeInactive=false}={}){
     const p=String(phone||''); ensureDefaultStream(p);
-    return streams.filter(s=>String(s.providerPhone)===p && (includeInactive || (s.active!==false && !s.suspended)));
+    return streams.filter(s=>String(s.providerPhone)===p && (includeInactive || ((s.isDefault||multiStreamEnabled(p)) && s.active!==false && !s.suspended)));
   }
   function streamById(id){ return streams.find(s=>String(s.id)===String(id||'')); }
   function eligibleStreams(item,{includeInactive=false}={}){
@@ -7843,7 +7843,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     const ids=Array.isArray(item.serviceStreamIds)?item.serviceStreamIds.map(String):[];
     if(!ids.length) return all;
     const chosen=all.filter(s=>ids.includes(String(s.id)));
-    return chosen.length ? chosen : all.filter(s=>s.isDefault);
+    return chosen; // An explicitly assigned listing must not silently borrow a different stream.
   }
   function streamScore(s){
     const points=clamp(s && s.scorePoints != null?s.scorePoints:DEFAULT_SCORE_POINTS,0,SERVICE_SCORE_MAX);
@@ -7858,7 +7858,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     return {points:Number(points.toFixed(2)),stars:Number((points/10).toFixed(1)),provisional:completed<5,completedBookings:completed,streamCount:ss.filter(s=>s.active!==false&&!s.suspended).length};
   }
   function providerGateState(phone){
-    const all=providerStreams(phone,{includeInactive:true});
+    const all=providerStreams(phone,{includeInactive:true}).filter(s=>s.isDefault||multiStreamEnabled(phone));
     const activeHealthy=all.filter(s=>s.active!==false&&!s.suspended&&streamScore(s).points>0&&streamIdentityComplete(s));
     if(activeHealthy.length)return {status:'ok',reason:'',healthyStreams:activeHealthy.length,totalStreams:all.length};
     const activeIdentityMissing=all.filter(s=>s.active!==false&&!s.suspended&&streamScore(s).points>0&&!streamIdentityComplete(s));
@@ -7973,22 +7973,21 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   function streamCanTake(s,startAt,durationMinutes,turnaroundMinutes,ignoreBookingId){
     if(!s||s.active===false||s.suspended||streamScore(s).points<=0)return {ok:false,reason:'Stream is paused or suspended.'};
     if(!streamIdentityComplete(s))return {ok:false,reason:'Set this staff member’s private mobile number before assigning bookings to this stream.'};
-    const activeCount=bookings.filter(b=>String(b.streamId||'')===String(s.id)&&committedStatuses.has(lower(b.status))).length;
+    const activeCount=bookings.filter(b=>String(b.streamId||'')===String(s.id)&&String(b.id)!==String(ignoreBookingId||'')&&committedStatuses.has(lower(b.status))).length;
     if(activeCount>=MAX_ACTIVE_PER_STREAM)return {ok:false,reason:`This stream already has ${MAX_ACTIVE_PER_STREAM} active paid bookings.`};
-    const cap=Math.max(1,Math.min(20,Number(s.concurrentCapacity||1)));
+    const cap=1; // One real staff resource cannot perform simultaneous services.
     const overlap=streamOverlapCount(s.id,startAt,durationMinutes,turnaroundMinutes,ignoreBookingId);
     if(overlap>=cap)return {ok:false,reason:'This stream already has an overlapping booking.'};
     return {ok:true,overlap,capacity:cap};
   }
   function selectStreamForBooking(item,b,requestedStreamId){
     const eligible=eligibleStreams(item);
-    let s=requestedStreamId?eligible.find(x=>String(x.id)===String(requestedStreamId)):null;
-    if(!s && eligible.length===1)s=eligible[0];
-    if(!s && !multiStreamEnabled(item.sellerPhone))s=eligible[0]||ensureDefaultStream(item.sellerPhone);
-    if(!s)return {error:'Choose the staff/service stream that will fulfil this booking.'};
-    const check=streamCanTake(s,b.proposedStartAt||b.neededAt,bookingDurationMinutes(b),b.turnaroundMinutes,b.id);
-    if(!check.ok)return {error:check.reason};
-    return {stream:s};
+    const check=s=>streamCanTake(s,b.proposedStartAt||b.neededAt,bookingDurationMinutes(b),b.turnaroundMinutes,b.id);
+    if(requestedStreamId){const s=eligible.find(x=>String(x.id)===String(requestedStreamId));if(!s)return {error:'The assigned stream is no longer available for this listing.'};const result=check(s);return result.ok?{stream:s}:{error:result.reason};}
+    // Deterministic automatic assignment. Never switch an existing accepted booking implicitly.
+    const sorted=eligible.slice().sort((a,z)=>committedForStream(a.id).length-committedForStream(z.id).length||String(a.id).localeCompare(String(z.id)));
+    for(const s of sorted){if(check(s).ok)return {stream:s};}
+    return {error:sorted.length===1?check(sorted[0]).reason:'No eligible service stream is available for the proposed time.'};
   }
 
   function scoreEvent(b,code,points,detail){
@@ -8383,10 +8382,11 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   function committedForItem(code){return bookings.filter(b=>String(b.itemCode)===String(code||'')&&committedStatuses.has(lower(b.status)));}
   function snapshot(item){
     if(!isService(item))return null;prune();const rec=availability.get(String(item.code||item.id))||{};const mode=availabilityMode(item);const eligible=eligibleStreams(item);const active=eligible.filter(s=>s.active!==false&&!s.suspended&&streamScore(s).points>0);
-    const now=nowIso();const freeNow=active.filter(s=>streamCanTake(s,now,serviceHours(item),Number(item.turnaroundMinutes||0),null).ok);
+    const now=nowIso();const freeNow=active.filter(s=>streamCanTake(s,now,serviceMinutes(item),Number(item.turnaroundMinutes||0),null).ok);
     const liveValid=rec.liveUntil&&Date.parse(rec.liveUntil)>Date.now();let status=mode;const gate=providerGateState(item.sellerPhone);
     if(gate.status==='suspended')status='suspended';else if(gate.status==='setup_required')status='setup_required';else if(gate.status==='no_active_streams')status='no_active_streams';else if(rec.paused)status='paused';else if(mode==='instant'&&!liveValid)status='offline';else if(mode==='instant'&&freeNow.length)status='live_green';else if(mode==='instant'&&active.length)status='live_amber';
     const rel=providerReliability(item.sellerPhone);const capacityUsed=eligible.reduce((sum,s)=>sum+committedForStream(s.id).length,0),capacityLimit=Math.max(1,eligible.length)*MAX_ACTIVE_PER_STREAM;
+    if(!active.some(s=>streamIdentityComplete(s))&&!['suspended','setup_required','no_active_streams','paused'].includes(status))status='no_active_streams';
     const listingIssue=tp72ListingIssue(item);if(listingIssue)status='listing_correction_required';
     return {mode,status,statusReason:listingIssue||gate.reason||'',capacityUsed,capacityLimit,remainingSlots:Math.max(0,capacityLimit-capacityUsed),itemBookings:committedForItem(item.code||item.id).length,liveUntil:liveValid?rec.liveUntil:null,paused:!!rec.paused,
       pendingEnquiries:pendingQueue(item.sellerPhone).length,eligibleStreams:eligible.length,availableStreamsNow:freeNow.length,providerKind:providerKind(item.sellerPhone),
@@ -8436,11 +8436,66 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   app.post('/api/services/:itemCode/location-pin',requireAuth,async(req,res)=>{await load().catch(()=>{});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});if(!providerOwns(req,item)&&req.user.role!=='admin')return res.status(403).json({error:'Only this service provider can set the service-location pin.'});const pin=normalizeLocationPin(req.body&&req.body.pin,'provider_gps');if(!pin)return res.status(400).json({error:'A valid GPS pin is required.'});item.serviceLocationPin=pin;item.updatedAt=nowIso();try{await dbUpsertItem(item);}catch(_){}logAudit(req,'service_location_pin_updated',{itemCode:item.code,providerPhone:item.sellerPhone,accuracy:pin.accuracy});res.json({ok:true,itemCode:String(item.code),hasPin:true,pin});});
   app.post('/api/services/:itemCode/availability',requireAuth,async(req,res)=>{await load().catch(()=>{});const item=itemByCode(req.params.itemCode);if(!isService(item))return res.status(404).json({error:'Service listing not found.'});if(!providerOwns(req,item)&&req.user.role!=='admin')return res.status(403).json({error:'Only this service provider can change availability.'});const action=lower(req.body&&req.body.action),mode=availabilityMode(item);if(['go_live','resume'].includes(action)&&tp72ListingIssue(item))return res.status(409).json({error:tp72ListingIssue(item),code:'SERVICE_LISTING_INVALID'});const rec=availability.get(String(item.code))||{id:`service-availability:${item.code}`,itemCode:String(item.code),providerPhone:item.sellerPhone};if(action==='pause'){rec.paused=true;rec.liveUntil=null;}else if(action==='go_live'){if(mode!=='instant')return res.status(400).json({error:'Go live is only available for services lasting 15 minutes–5 hours.'});const hours=[1,2,4,8].includes(Number(req.body.liveHours))?Number(req.body.liveHours):2;rec.paused=false;rec.liveUntil=iso(Date.now()+hours*3600000);}else if(action==='resume')rec.paused=false;else return res.status(400).json({error:'Choose go_live, pause or resume.'});rec.updatedAt=nowIso();rec.updatedBy=req.user.phone;availability.set(String(item.code),rec);await persist('availability',rec);logAudit(req,'service_availability_updated',{itemCode:item.code,action,status:snapshot(item).status});res.json({ok:true,availability:snapshot(item)});});
 
-  app.get('/api/services/streams',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();const providerPhone=req.user.role==='admin'&&req.query.providerPhone?String(req.query.providerPhone):String(req.user.phone);if(req.user.role!=='admin'&&String(providerPhone)!==String(req.user.phone))return res.status(403).json({error:'Not allowed.'});let ss=providerStreams(providerPhone,{includeInactive:true});const item=req.query.itemCode?itemByCode(req.query.itemCode):null;if(item&&String(item.sellerPhone)!==String(providerPhone))return res.status(403).json({error:'Listing does not belong to this provider.'});const startAt=clean(req.query.startAt,80),duration=Number(req.query.durationMinutes||((req.query.durationHours||serviceHours(item)||1)*60)),turnaround=Number(req.query.turnaroundMinutes||item?.turnaroundMinutes||0);const eligibleIds=item?new Set(eligibleStreams(item,{includeInactive:true}).map(s=>String(s.id))):null;
-    const rows=ss.map(s=>{const score=streamScore(s),check=startAt?streamCanTake(s,startAt,duration,turnaround,null):{ok:s.active!==false&&!s.suspended&&streamIdentityComplete(s),reason:streamIdentityComplete(s)?'':'Staff identity number required'};return{...s,staffPhone:undefined,staffIdentityKey:undefined,staffPhoneMasked:maskStaffPhone(s.staffPhone),identityComplete:streamIdentityComplete(s),scorePoints:score.points,stars:score.stars,provisional:score.provisional,eligibleForItem:eligibleIds?eligibleIds.has(String(s.id)):true,availableForSlot:!!check.ok,availabilityReason:check.ok?'Available':check.reason,activePaidBookings:committedForStream(s.id).length};});res.json({ok:true,providerPhone,providerKind:providerKind(providerPhone),multiStreamEnabled:multiStreamEnabled(providerPhone),reliability:providerReliability(providerPhone),streams:rows});});
-  app.post('/api/services/streams',requireAuth,async(req,res)=>{await load().catch(()=>{});if(req.user.role!=='seller'&&req.user.role!=='admin')return res.status(403).json({error:'Service provider access required.'});const phone=String(req.user.phone);if(req.user.role!=='admin'&&!multiStreamEnabled(phone))return res.status(409).json({error:'Additional streams are available only to company Service Provider accounts with Multiple streams enabled.'});const name=clean(req.body&&req.body.name,80),roleLabel=clean(req.body&&req.body.roleLabel,100),staffPhone=normalizeStaffPhone(req.body&&req.body.staffPhone);if(name.length<2)return res.status(400).json({error:'Enter the staff/service stream name.'});if(!staffPhone)return res.status(400).json({error:'Enter a valid 10-digit staff mobile number. It is kept private and is used to prevent duplicate staff streams.'});const duplicate=duplicateStaffStream(phone,staffPhone,null);if(duplicate)return res.status(409).json({error:`This staff member already has a stream (${duplicate.name}). Edit or reactivate that stream instead of creating another one.`,existingStreamId:duplicate.id});let avatarUrl=clean(req.body&&req.body.avatarUrl,500);const avatarDataUrl=String(req.body&&req.body.avatarDataUrl||'');if(!avatarUrl&&!avatarDataUrl.startsWith('data:image'))return res.status(400).json({error:'A clear staff profile photo/selfie is required for each independent service stream.'});if(avatarDataUrl.startsWith('data:image')){try{avatarUrl=await persistImageDataUrl(avatarDataUrl,{prefix:'service-stream',folder:`tutopay/service-streams/${phone}`});}catch(e){return res.status(400).json({error:'Could not save the stream profile image.'});}}
-    const s={id:uuid(),providerPhone:phone,name,roleLabel:roleLabel||'Service professional',avatarUrl,staffPhone,staffIdentityKey:staffIdentityKey(staffPhone),active:true,suspended:false,concurrentCapacity:Math.max(1,Math.min(20,Number(req.body&&req.body.concurrentCapacity||1))),scorePoints:DEFAULT_SCORE_POINTS,completedBookings:0,defaultCount:0,recentOutcomes:[],createdAt:nowIso(),updatedAt:nowIso(),isDefault:false,history:[{at:nowIso(),actor:phone,action:'stream_created'}]};streams.push(s);await persist('stream',s);logAudit(req,'service_stream_created',{streamId:s.id,name:s.name,identity:'private_mobile_verified'});const score=streamScore(s);res.status(201).json({ok:true,stream:{...s,staffPhone:undefined,staffIdentityKey:undefined,staffPhoneMasked:maskStaffPhone(s.staffPhone),identityComplete:true,...score}});});
-  app.post('/api/services/streams/:id',requireAuth,async(req,res)=>{await load().catch(()=>{});const s=streamById(req.params.id);if(!s)return res.status(404).json({error:'Service stream not found.'});if(req.user.role!=='admin'&&String(s.providerPhone)!==String(req.user.phone))return res.status(403).json({error:'Not allowed.'});const action=lower(req.body&&req.body.action);if(action==='pause')s.active=false;else if(action==='resume'){if(s.suspended)return res.status(409).json({error:'This stream is suspended and requires review before it can resume.'});s.active=true;}else if(action==='update'){if(req.body.name)s.name=clean(req.body.name,80);if(req.body.roleLabel)s.roleLabel=clean(req.body.roleLabel,100);if(req.body.concurrentCapacity!=null)s.concurrentCapacity=Math.max(1,Math.min(20,Number(req.body.concurrentCapacity||1)));if(req.body.staffPhone!=null){const nextPhone=normalizeStaffPhone(req.body.staffPhone);if(!nextPhone)return res.status(400).json({error:'Enter a valid 10-digit staff mobile number.'});const current=normalizeStaffPhone(s.staffPhone);if(current&&current!==nextPhone&&req.user.role!=='admin')return res.status(409).json({error:'A staff identity number is locked once set. Pause this stream and contact Admin if the staff identity must be corrected.'});const duplicate=duplicateStaffStream(s.providerPhone,nextPhone,s.id);if(duplicate)return res.status(409).json({error:`That staff mobile number is already attached to ${duplicate.name}. One staff member cannot own multiple independent streams.`,existingStreamId:duplicate.id});s.staffPhone=nextPhone;s.staffIdentityKey=staffIdentityKey(nextPhone);}}else return res.status(400).json({error:'Choose pause, resume or update.'});s.updatedAt=nowIso();streamHistory(s).push({at:s.updatedAt,actor:req.user.phone,action});await persist('stream',s);const score=streamScore(s);res.json({ok:true,stream:{...s,staffPhone:undefined,staffIdentityKey:undefined,staffPhoneMasked:maskStaffPhone(s.staffPhone),identityComplete:streamIdentityComplete(s),...score}});});
+  // v0.73 — one staff member = one stream; reuse durable Classic service records.
+  const TP73_MAX_STREAMS=5;
+  const tp73Busy=new Set();
+  const tp73Provider=req=>req.user.role==='admin'||req.user.accountRole==='service_provider'||req.user.role==='service_provider'||(req.user.role==='seller'&&items.some(it=>isService(it)&&tpRequestPhoneMatches(it.sellerPhone,req.user.phone)));
+  const tp73LockedStatuses=new Set(['awaiting_buyer','agreement_ready','payment_pending','booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','service_stale','start_window_expired','reschedule_pending_client','reschedule_pending_provider','reschedule_required_payment','payment_review','service_resolution_review']);
+  const tp73Assigned=s=>bookings.filter(b=>String(b.streamId||'')===String(s.id)&&tp73LockedStatuses.has(lower(b.status)));
+  function tp73Row(s,item,startAt,duration,turnaround){
+    const score=streamScore(s),eligible=!item||eligibleStreams(item,{includeInactive:true}).some(x=>String(x.id)===String(s.id));
+    const enabled=s.isDefault||multiStreamEnabled(s.providerPhone);
+    const check=startAt?streamCanTake(s,startAt,duration,turnaround,null):{ok:s.active!==false&&!s.suspended&&score.points>0&&streamIdentityComplete(s),reason:'Paused, suspended or missing staff identity.'};
+    return {id:s.id,name:s.name,roleLabel:s.roleLabel,avatarUrl:s.avatarUrl||'',isDefault:!!s.isDefault,active:enabled&&s.active!==false,suspended:!!s.suspended,staffPhoneMasked:maskStaffPhone(s.staffPhone),identityComplete:streamIdentityComplete(s),concurrentCapacity:1,scorePoints:score.points,stars:score.stars,provisional:score.provisional,eligibleForItem:eligible,availableForSlot:enabled&&eligible&&!!check.ok,availabilityReason:!enabled?'Multiple streams are not enabled.':!eligible?'Not assigned to this listing.':check.ok?'Available':check.reason,activePaidBookings:committedForStream(s.id).length,assignedOpenBookings:tp73Assigned(s).length,completedBookings:Number(s.completedBookings||0)};
+  }
+  function tp73Route(fn,write=false){return async(req,res)=>{
+    if(!tp73Provider(req))return res.status(403).json({error:'Service provider access required.'});
+    const lock=String(req.user.phone);if(write&&tp73Busy.has(lock))return res.status(409).json({error:'A stream change is already in progress. Try again.'});if(write)tp73Busy.add(lock);
+    try{await load();prune();return await fn(req,res);}catch(e){console.error('[tp73] stream operation failed',e.message);return res.status(503).json({error:'Could not complete the stream operation. Please retry.'});}finally{if(write)tp73Busy.delete(lock);}
+  };}
+  app.get('/api/services/streams',requireAuth,tp73Route(async(req,res)=>{
+    const phone=req.user.role==='admin'&&req.query.providerPhone?String(req.query.providerPhone):String(req.user.phone);
+    const item=req.query.itemCode?itemByCode(req.query.itemCode):null;if(req.query.itemCode&&(!isService(item)||!tpRequestPhoneMatches(item.sellerPhone,phone)))return res.status(403).json({error:'Listing does not belong to this provider.'});
+    const ss=providerStreams(phone,{includeInactive:true}),startAt=clean(req.query.startAt,80),duration=Number(req.query.durationMinutes||((req.query.durationHours||serviceHours(item)||1)*60)),turnaround=Number(req.query.turnaroundMinutes||item?.turnaroundMinutes||0);
+    res.json({ok:true,providerPhone:phone,providerKind:providerKind(phone),multiStreamEnabled:multiStreamEnabled(phone),maxStreams:TP73_MAX_STREAMS,reliability:providerReliability(phone),streams:ss.map(s=>tp73Row(s,item,startAt,duration,turnaround))});
+  }));
+  app.post('/api/services/streams/mode',requireAuth,tp73Route(async(req,res)=>{
+    const phone=String(req.user.phone),u=userByPhone(phone);
+    if(!u||providerKind(phone)!=='company')return res.status(409).json({error:'Multiple streams require a company service-provider profile. Individual providers retain one primary stream.'});
+    if(req.body?.enabled!==true||req.body?.confirmed!==true)return res.status(400).json({error:'Confirm that each additional stream represents a real, distinct staff member.'});
+    // Do not change or pause the existing primary stream or existing bookings.
+    ensureDefaultStream(phone);
+    const profile={...(u.profile||{}),serviceProviderKind:'company',serviceMultiStreamEnabled:true};
+    if(dbEnabled()){const r=await _pgPool.query(`UPDATE tutopay_users SET data=jsonb_set(data,'{profile}',COALESCE(data->'profile','{}'::jsonb)||$2::jsonb,true),updated_at=NOW() WHERE phone=$1 RETURNING phone`,[String(u.phone),JSON.stringify({serviceProviderKind:'company',serviceMultiStreamEnabled:true})]);if(!r.rows?.length)throw new Error('Account record missing');}
+    u.profile=profile;logAudit(req,'service_multi_stream_enabled',{providerPhone:phone});res.json({ok:true,multiStreamEnabled:true});
+  },true));
+  app.post('/api/services/streams',requireAuth,tp73Route(async(req,res)=>{
+    const phone=String(req.user.phone);if(!multiStreamEnabled(phone))return res.status(409).json({error:'Enable multiple streams on a company provider profile first.'});
+    const all=providerStreams(phone,{includeInactive:true});if(all.length>=TP73_MAX_STREAMS)return res.status(409).json({error:'Pilot limit: five streams including the primary stream. Reactivate an existing stream if needed.'});
+    const name=clean(req.body?.name,80),roleLabel=clean(req.body?.roleLabel,100),staffPhone=normalizeStaffPhone(req.body?.staffPhone);
+    if(name.length<2||!staffPhone)return res.status(400).json({error:'Enter a staff name and a valid 10-digit private mobile number.'});
+    if(duplicateStaffStream(phone,staffPhone,null))return res.status(409).json({error:'That staff mobile number already has a stream. Edit or reactivate it.'});
+    const avatarDataUrl=String(req.body?.avatarDataUrl||'');if(!/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(avatarDataUrl)||avatarDataUrl.length>3000000)return res.status(400).json({error:'Upload a JPEG, PNG or WebP staff photo under 2 MB.'});
+    const avatarUrl=await persistImageDataUrl(avatarDataUrl,{prefix:'service-stream',folder:`tutopay/service-streams/${phone}`});if(!avatarUrl)throw new Error('Image save failed');
+    if(duplicateStaffStream(phone,staffPhone,null)||providerStreams(phone,{includeInactive:true}).length>=TP73_MAX_STREAMS)return res.status(409).json({error:'A matching stream exists or the pilot limit was reached.'});
+    const st={id:uuid(),providerPhone:phone,name,roleLabel:roleLabel||'Service professional',avatarUrl,staffPhone,staffIdentityKey:staffIdentityKey(staffPhone),active:true,suspended:false,concurrentCapacity:1,scorePoints:DEFAULT_SCORE_POINTS,completedBookings:0,defaultCount:0,recentOutcomes:[],createdAt:nowIso(),updatedAt:nowIso(),isDefault:false,history:[{at:nowIso(),actor:phone,action:'stream_created'}]};
+    await persist('stream',st);streams.push(st);logAudit(req,'service_stream_created',{streamId:st.id,name:st.name,identity:'private_mobile_declared'});res.status(201).json({ok:true,stream:tp73Row(st)});
+  },true));
+  app.post('/api/services/streams/:id',requireAuth,tp73Route(async(req,res)=>{
+    const st=streamById(req.params.id);if(!st)return res.status(404).json({error:'Service stream not found.'});
+    if(req.user.role!=='admin'&&!tpRequestPhoneMatches(st.providerPhone,req.user.phone))return res.status(403).json({error:'Not allowed.'});
+    const action=lower(req.body?.action),next={...st,history:[...asArray73(st.history)]};
+    if(action==='pause'){if(tp73Assigned(st).length)return res.status(409).json({error:'Resolve the open bookings assigned to this stream before pausing it. Existing agreements must be honoured.'});next.active=false;}
+    else if(action==='resume'){if(st.suspended||streamScore(st).points<=0||!streamIdentityComplete(st)||(!st.isDefault&&!multiStreamEnabled(st.providerPhone)))return res.status(409).json({error:'This stream needs identity setup, multiple-stream activation or a reliability review before resuming.'});next.active=true;}
+    else if(action==='update'){
+      if(req.body?.name!=null){const name=clean(req.body.name,80);if(name.length<2)return res.status(400).json({error:'Enter a stream name.'});next.name=name;}
+      if(req.body?.roleLabel!=null)next.roleLabel=clean(req.body.roleLabel,100)||'Service professional';
+      if(req.body?.staffPhone!=null){const p=normalizeStaffPhone(req.body.staffPhone);if(!p||st.isDefault||duplicateStaffStream(st.providerPhone,p,st.id)||(normalizeStaffPhone(st.staffPhone)&&normalizeStaffPhone(st.staffPhone)!==p&&req.user.role!=='admin'))return res.status(409).json({error:'The private staff identity is invalid, duplicated or locked. Contact Admin for corrections.'});next.staffPhone=p;next.staffIdentityKey=staffIdentityKey(p);}
+    }else return res.status(400).json({error:'Choose pause, resume or update.'});
+    next.concurrentCapacity=1;next.updatedAt=nowIso();next.history.push({at:next.updatedAt,actor:req.user.phone,action});const wasActive=st.active;if(action==='pause')st.active=false;try{await persist('stream',next);}catch(e){if(action==='pause')st.active=wasActive;throw e;}Object.assign(st,next);logAudit(req,'service_stream_updated',{streamId:st.id,action});res.json({ok:true,stream:tp73Row(st)});
+  },true));
+  function asArray73(v){return Array.isArray(v)?v:[];}
+  app.get('/api/tp73/streams-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:true,version:'0.73',streamManagement:true,automaticAssignment:true,maxStreams:TP73_MAX_STREAMS,capacityPerStream:1,serviceEngineLoaded:loaded&&(!dbEnabled()||loadedFromDb)});});
 
 
   app.get('/api/admin/service-provider-reviews',requireAuth,async(req,res)=>{
