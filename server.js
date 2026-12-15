@@ -2307,7 +2307,7 @@ function tp75Conflict(user, population = users, storagePhone = user?.phone) {
   if (id && population.some(other => other !== user && tp75IdentityId(other) === id)) return 'duplicate_identity';
   if (user.masterAccount) {
     const m=user.masterAccount;
-    if(m.schemaVersion!==1 || typeof m.id!=='string' || !m.id.trim() || m.primaryRole!==user.role || !m.roles || Object.keys(m.roles).length!==3 || ['buyer','seller','service_provider'].some(role=>m.roles[role]?.id!==`${m.id}:${role}` || m.roles[role]?.status!==(role===user.role?'active':'setup_required')))return 'identity_record_review';
+    if(m.schemaVersion!==1 || typeof m.id!=='string' || !m.id.trim() || m.primaryRole!==user.role || !m.roles || Object.keys(m.roles).length!==3 || ['buyer','seller','service_provider'].some(role=>m.roles[role]?.id!==`${m.id}:${role}` || !(m.roles[role]?.status==='active' && (role===user.role || (m.roles[role]?.profileSource==='tp76_onboarding' && m.roles[role]?.profile && typeof m.roles[role].profile==='object')) || (role!==user.role && m.roles[role]?.status==='setup_required'))))return 'identity_record_review';
   }
   return '';
 }
@@ -2324,12 +2324,73 @@ function tp75EnsureMaster(user, population = users) {
   if (!user.masterAccount) user.masterAccount = tp75NewMaster(user);
   return user.masterAccount;
 }
-function tp75AccountView(user, population = users) {
+function tp75AccountView(user, population = users, activeRole = user?.role) {
   if (!tp75PublicAccount(user)) return null;
   const conflict = tp75Conflict(user,population), master = user.masterAccount;
   if (conflict || !master) return { schemaVersion:1, status:'review_required', reason:conflict || 'migration_pending', activeRole:user.role, switchingEnabled:false };
-  return { schemaVersion:1, status:'ready', accountId:master.id, phone:tp75CanonicalPhone(user.phone), activeRole:user.role, switchingEnabled:false,
+  return { schemaVersion:1, status:'ready', accountId:master.id, phone:tp75CanonicalPhone(user.phone), activeRole, switchingEnabled:tp76Enabled(),
     roles:['buyer','seller','service_provider'].map(role => ({ role, profileId:master.roles[role].id, status:master.roles[role].status })) };
+}
+// TP76: sandbox-only role activation. The original user.role and identity stay immutable.
+function tp76Enabled(){return dbEnabled() && ['demo','mtn_sandbox'].includes(PAYMENTS_MODE) && String(process.env.TP76_ROLE_SWITCHING||'true').toLowerCase()!=='false';}
+function tp76CanUse(user,role){return !user?.disabled&&tp75PublicAccount(user)&&!tp75Conflict(user)&&!!user.masterAccount&&tp75PublicRole(role)&&user.masterAccount.roles[role]?.status==='active';}
+function tp76Role(req){return req.user?.accountRole||req.user?.role;}
+function tp76Profile(user,role){
+  const base=normalizePublicProfile(user.profile||{},user.phone), extra=user.masterAccount?.roles?.[role]?.profile;
+  if(!extra)return base;
+  const p={...base,...extra};
+  if(role==='service_provider')p.serviceMultiStreamEnabled=!!base.serviceMultiStreamEnabled;
+  return normalizePublicProfile(p,user.phone);
+}
+function tp76Kyc(user,role){return role===user.role?getEffectiveKycLevel(user):'basic';}
+function tp76ProviderRole(user){return user?.role==='seller'&&!tp76CanUse(user,'service_provider')?'seller':'service_provider';}
+function tp76SellerRole(user){return user?.role==='service_provider'&&!tp76CanUse(user,'seller')?'service_provider':'seller';}
+function tp76IsService(record){return !!(record?.serviceBookingId||record?.providerPhone||String(record?.listingType||record?.requestType||record?.itemSnapshot?.listingType||'').toLowerCase()==='service'||(record?.itemCode&&String(findItem(record.itemCode)?.listingType||'').toLowerCase()==='service'));}
+function tp76OwnRole(user,record,kind){
+  if(!record||!user)return null;
+  if(kind==='item')return tpRequestPhoneMatches(user.phone,record.sellerPhone)?(tp76IsService(record)?tp76ProviderRole(user):tp76SellerRole(user)):null;
+  if(tpRequestPhoneMatches(user.phone,record.buyerPhone||record.fromPhone))return 'buyer';
+  if(tpRequestPhoneMatches(user.phone,record.providerPhone||record.toPhone||record.sellerPhone))return tp76IsService(record)?tp76ProviderRole(user):tp76SellerRole(user);
+  return null;
+}
+function tp76MultiAccount(user){return tp76Enabled()&&tp75PublicAccount(user)&&!tp75Conflict(user)&&Object.values(user.masterAccount?.roles||{}).filter(r=>r.status==='active').length>1;}
+function tp76Visible(req,record,kind){const u=findUserByPhone(req.user.phone);return !tp76MultiAccount(u)||tp76OwnRole(u,record,kind)===tp76Role(req);}
+function tp76Guard(req,user){
+  if(!tp76MultiAccount(user))return '';
+  const role=tp76Role(req),path=String(req.path||''),method=String(req.method||'GET').toUpperCase(),write=!['GET','HEAD','OPTIONS'].includes(method);
+  const denied='Switch to the appropriate commercial console for this action.';
+  if(write&&/^\/api\/(?:tp25\/items|items)$/.test(path))return role==='seller' ? '' : denied;
+  if(write&&path==='/api/tp54/services')return role==='service_provider'||tp76ProviderRole(user)===role?'':denied;
+  if((/\/api\/services\/streams(?:\/|$)/.test(path)||/\/api\/services\/provider-review/.test(path)))return tp76ProviderRole(user)===role?'':denied;
+  let m=path.match(/^\/api\/transactions\/([^/]+)/);if(m){const t=transactions.find(x=>String(x.id)===m[1]);if(t&&tp76OwnRole(user,t)!==role)return denied;}
+  m=path.match(/^\/api\/requests\/([^/]+)/);if(m){const r=requests.find(x=>String(x.id)===m[1]);if(r&&tp76OwnRole(user,r)!==role)return denied;}
+  m=path.match(/^\/api\/services\/bookings\/([^/]+)/);if(m){const b=globalThis.__tp65ClassicEngine?.bookings.find(x=>String(x.id)===m[1])||requests.find(x=>String(x.serviceBookingId||x.id)===m[1]);if(b&&tp76OwnRole(user,b)!==role)return denied;if(write&&/\/(?:rating|buyer-response|payment-transaction(?:-v062)?|payment-prepare-v06[01])$/.test(path)&&role!=='buyer')return denied;if(write&&/\/respond$/.test(path)&&role!==tp76ProviderRole(user))return denied;}
+  m=path.match(/^\/api\/(?:tp24\/|tp72\/|tp74\/)?(?:items|services)\/([^/]+)\/(?:pricing(?:-live)?|delivery|streams|availability|location-pin)$/);if(write&&m){const item=findItem(m[1])||items.find(x=>String(x.id)===m[1]);if(item&&tp76OwnRole(user,item,'item')!==role)return denied;}
+  m=path.match(/^\/api\/archive\/([^/]+)\/([^/]+)/);if(write&&m){const list=['transaction','tx'].includes(m[1])?transactions:['request','reply'].includes(m[1])?requests:items;const r=list.find(x=>String(x.id)===m[2]||String(x.code)===m[2]);if(r&&tp76OwnRole(user,r,list===items?'item':'record')!==role)return denied;}
+  if(write&&path==='/api/items/bulk-pricing')return denied; // legacy bulk endpoint is not role-scoped
+  if(write&&/^\/api\/kyc\/(submit|reply)$/.test(path)&&role!==user.role)return 'Use your original console for identity verification; role-specific commercial review is not yet available.';
+  return '';
+}
+function tp76UserResponse(user,role,token){const p=tp76Profile(user,role);return {token,user:{id:user.id,phone:user.phone,role,profile:p,displayName:p.displayName,firstName:p.firstName,businessName:p.businessName,kycLevel:tp76Kyc(user,role),masterAccount:tp75AccountView(user,users,role)}};}
+const tp76Busy=new Set();
+async function tp76Activate(user,role,body){
+  if(!tp76Enabled()||!tp75PublicAccount(user)||tp75Conflict(user)||!user.masterAccount)throw Error('Account switching requires a ready sandbox master account.');
+  if(!tp75PublicRole(role))throw Error('Choose a public commercial role.');
+  if(tp76CanUse(user,role))return;
+  if(body.accepted!==true)throw Error('Accept the role-specific marketplace obligations.');
+  const base=user.profile||{}, name=String(body.businessName||'').trim(), kind=String(body.accountKind||'');
+  if(role!=='buyer'&&(!['individual','company'].includes(kind)||name.length<2||name.length>100))throw Error('Enter a business or trading name and ownership type.');
+  const profile={businessName:role==='buyer'?'':name,accountKind:role==='buyer'?'':kind};
+  if(role==='service_provider'){
+    if(!['single','streams'].includes(body.capacity)||typeof body.serviceCategory!=='string'||body.serviceCategory.trim().length<2||body.serviceCategory.length>100||typeof body.serviceArea!=='string'||body.serviceArea.trim().length<2||body.serviceArea.length>120)throw Error('Enter your service category, area and delivery capacity.');
+    Object.assign(profile,{serviceCategory:body.serviceCategory.trim(),serviceArea:body.serviceArea.trim(),serviceProviderKind:kind,servicePolicyAccepted:true});
+  }
+  const master=JSON.parse(JSON.stringify(user.masterAccount));master.roles[role]={...master.roles[role],status:'active',profileSource:'tp76_onboarding',profile,activatedAt:nowIso()};
+  // Existing legacy service streams must retain their capacity settings.
+  const mode=role==='service_provider'?!!base.serviceMultiStreamEnabled||body.capacity==='streams':!!base.serviceMultiStreamEnabled;
+  const result=await _pgPool.query("UPDATE tutopay_users SET data=jsonb_set(jsonb_set(data,'{masterAccount}',$2::jsonb,true),'{profile}',COALESCE(data->'profile','{}'::jsonb)||$3::jsonb,true),updated_at=NOW() WHERE phone=$1 AND data->'masterAccount'=$4::jsonb AND COALESCE(data->>'disabled','false')<>'true' RETURNING phone",[user.phone,JSON.stringify(master),JSON.stringify(role==='service_provider'?{serviceMultiStreamEnabled:mode}:{}),JSON.stringify(user.masterAccount)]);
+  if(!result.rows?.length)throw Error('Account changed. Refresh or sign in again.');
+  user.masterAccount=master;if(role==='service_provider')user.profile={...base,serviceMultiStreamEnabled:mode};
 }
 function tp75SameAccount(a,b,population=users) {
   if (!a || !b) return false;
@@ -2575,8 +2636,8 @@ if (!token || !sessions.has(token)) {
   const currentUser = findUserByPhone(session.phone);
   if (currentUser) {
     ensureUserKycDefaults(currentUser);
-    session.role = currentUser.role;
-    session.kycLevel = getEffectiveKycLevel(currentUser);
+    session.role = tp76Enabled()&&tp76CanUse(currentUser,session.selectedRole)?session.selectedRole:currentUser.role;
+    session.kycLevel = tp76Kyc(currentUser,session.role);
     session.kycStatus = currentUser.kycStatus;
     session.disabled = !!currentUser.disabled;
     if (session.disabled) {
@@ -2590,13 +2651,14 @@ if (!token || !sessions.has(token)) {
   req.user = {...session}; // Keep the stored session role canonical.
   delete req.user.accountRole;
   const master = currentUser && tp75AccountView(currentUser);
-  if (master?.status === 'ready') { req.user.masterAccountId=master.accountId; req.user.roleProfileId=`${master.accountId}:${currentUser.role}`; }
+  if (master?.status === 'ready') { req.user.masterAccountId=master.accountId; req.user.roleProfileId=`${master.accountId}:${session.role}`; }
   // Compatibility boundary: service providers use the proven seller workflow
   // internally, while their persisted/public account category remains distinct.
   if (req.user && req.user.role === "service_provider") {
     req.user.accountRole = "service_provider";
     req.user.role = "seller";
   }
+  if(currentUser){if(tp76MultiAccount(currentUser)&&/^\/api\/services\/bookings\//.test(String(req.path||''))){try{await globalThis.__tp65ClassicEngine?.load();}catch(e){return res.status(503).json({error:'Service records are unavailable. Retry.'});}}const denied=tp76Guard(req,currentUser);if(denied)return res.status(403).json({error:denied});}
   next();
 }
 
@@ -2905,7 +2967,7 @@ app.post("/api/auth/login", loginLimiter, (req, res) => {
     if (rolePreference && String(rolePreference).trim()) {
       const requestedRole = String(rolePreference).trim().toLowerCase();
       const actualRole = String(user.role || "").trim().toLowerCase();
-      if (requestedRole !== actualRole) {
+      if (requestedRole !== actualRole && !(tp76Enabled()&&tp76CanUse(user,requestedRole))) {
         logAudit(req, "auth_login_failed", { reason: "role_mismatch", phoneTried: phoneNorm, requestedRole, actualRole });
         return res.status(403).json({ error: "Selected role does not match this account." });
       }
@@ -2945,7 +3007,7 @@ app.post("/api/auth/login", loginLimiter, (req, res) => {
 
   
 // If frontend sent profile data (name/selfie/logo), store it for cross-device display
-if (profile && typeof profile === "object") {
+if (profile && typeof profile === "object" && !tp76MultiAccount(user)) {
   try {
     const normalized = normalizePublicProfile({...profile,serviceMultiStreamEnabled:!!user.profile?.serviceMultiStreamEnabled}, phoneNorm);
     user.profile = normalized;
@@ -2974,12 +3036,14 @@ if (pilotInviteCode && (!user.pilotOnboarding || !user.pilotOnboarding.inviteCod
 
 clearLoginFailures(phoneNorm);
 
+const selectedRole=tp76Enabled()&&tp76CanUse(user,String(rolePreference||''))?String(rolePreference):user.role;
 const token = crypto.randomBytes(24).toString("hex");
   sessions.set(token, {
     id: user.id,
     phone: user.phone,
-    role: user.role,
-    kycLevel: getEffectiveKycLevel(user),
+    role: selectedRole,
+    selectedRole,
+    kycLevel: tp76Kyc(user,selectedRole),
     kycStatus: user.kycStatus,
     expiresAt: Date.now() + SESSION_TTL_MS,
   });
@@ -2987,8 +3051,8 @@ const token = crypto.randomBytes(24).toString("hex");
 
   logAudit(req, "auth_login_success", {
   phone: user.phone,
-  role: user.role,
-  kycLevel: getEffectiveKycLevel(user),
+  role: selectedRole,
+  kycLevel: tp76Kyc(user,selectedRole),
   kycStatus: user.kycStatus,
 });
 
@@ -2999,17 +3063,17 @@ const token = crypto.randomBytes(24).toString("hex");
     user: {
       id: user.id,
       phone: user.phone,
-      role: user.role,
-      kycLevel: getEffectiveKycLevel(user),
+      role: selectedRole,
+      kycLevel: tp76Kyc(user,selectedRole),
       kycStatus: user.kycStatus,
       pilotOnboarding: user.pilotOnboarding || null,
-      masterAccount: tp75AccountView(user),
-      profile: user.profile ? normalizePublicProfile(user.profile, user.phone) : null,
+      masterAccount: tp75AccountView(user,users,selectedRole),
+      profile: tp76Profile(user,selectedRole),
       firstName: user.profile ? normalizePublicProfile(user.profile, user.phone).firstName : "",
       lastName: user.profile ? normalizePublicProfile(user.profile, user.phone).lastName : "",
       fullName: user.profile ? normalizePublicProfile(user.profile, user.phone).fullName : "",
       displayName: user.profile ? normalizePublicProfile(user.profile, user.phone).displayName : "",
-      businessName: user.profile ? normalizePublicProfile(user.profile, user.phone).businessName : "",
+      businessName: tp76Profile(user,selectedRole).businessName,
     },
   });
 });
@@ -3036,11 +3100,25 @@ app.get('/api/tp75/account-health',(req,res)=>{
 app.get('/api/tp75/account',requireAuth,(req,res)=>{
   res.set('Cache-Control','private, no-store');
   const user=findUserByPhone(req.user.phone);
-  const account=tp75AccountView(user);
+  const account=tp75AccountView(user,users,tp76Role(req));
   if(!account)return res.status(403).json({error:'Master account is available only for public marketplace accounts.'});
   return res.json({ok:true,account});
 });
 
+app.get('/api/tp76/account-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:true,version:'0.76',storage:dbEnabled()?'postgres':'memory',roleSwitching:tp76Enabled(),staffRolesSeparated:true});});
+app.get('/api/tp76/account/profile',requireAuth,(req,res)=>{const u=findUserByPhone(req.user.phone);if(!u)return res.status(404).json({error:'Account not found.'});const p=tp76Profile(u,tp76Role(req));res.set('Cache-Control','private, no-store');return res.json({profile:p,businessName:p.businessName,displayName:p.displayName,avatarUrl:p.logoDataUrl||p.selfieDataUrl||p.logoUrl||p.selfieUrl||''});});
+app.post('/api/tp76/account/activate',requireAuth,async(req,res)=>{
+  const user=findUserByPhone(req.user.phone),role=String(req.body?.role||'');
+  if(!tp76Enabled()||!tp75PublicAccount(user))return res.status(403).json({error:'Public sandbox account required.'});
+  if(tp76Busy.has(user.phone))return res.status(409).json({error:'Account update in progress.'});tp76Busy.add(user.phone);
+  try{await tp76Activate(user,role,req.body||{});logAudit(req,'commercial_role_activated',{role});return res.json({ok:true,account:tp75AccountView(user,users,tp76Role(req))});}catch(e){return res.status(409).json({error:e.message});}finally{tp76Busy.delete(user.phone);}
+});
+app.post('/api/tp76/account/switch',requireAuth,async(req,res)=>{
+  const user=findUserByPhone(req.user.phone),role=String(req.body?.role||''),session=sessions.get(req.authToken);
+  if(!tp76Enabled()||!tp76CanUse(user,role)||!session)return res.status(403).json({error:'This role is not activated or requires review.'});
+  if(tp76Busy.has(user.phone))return res.status(409).json({error:'Account update in progress.'});tp76Busy.add(user.phone);
+  let conn;try{const updated={...session,selectedRole:role,role,kycLevel:tp76Kyc(user,role)},newToken=crypto.randomBytes(24).toString('hex');conn=await _pgPool.connect();await conn.query('BEGIN');const removed=await conn.query('DELETE FROM tutopay_sessions WHERE token=$1 OR token=$2 RETURNING token',[sessionTokenKey(req.authToken),req.authToken]);if(!removed.rows?.length)throw Error('Session expired');await conn.query('INSERT INTO tutopay_sessions(token,data,expires_at,updated_at) VALUES($1,$2::jsonb,$3,NOW())',[sessionTokenKey(newToken),JSON.stringify(updated),new Date(updated.expiresAt).toISOString()]);await conn.query('COMMIT');sessions.delete(req.authToken);sessions.set(newToken,updated);logAudit(req,'commercial_console_switched',{role});return res.json(tp76UserResponse(user,role,newToken));}catch(e){if(conn)try{await conn.query('ROLLBACK');}catch(_){}return res.status(503).json({error:'Unable to save console session. Retry or sign in again.'});}finally{if(conn)conn.release();tp76Busy.delete(user.phone);}
+});
 // -------- KYC (PSP/BoZ partner-demo prep) --------
 app.get("/api/kyc/me", requireAuth, (req, res) => {
   const user = ensureUserKycDefaults(findUserByPhone(req.user.phone));
@@ -3048,9 +3126,9 @@ app.get("/api/kyc/me", requireAuth, (req, res) => {
   ensureKycThreadDefaults(user);
   return res.json({
     phone: user.phone,
-    role: user.role,
+    role: tp76Role(req),
     kycStatus: user.kycStatus,
-    kycLevel: getEffectiveKycLevel(user),
+    kycLevel: tp76Kyc(user,tp76Role(req)),
     requestedKycLevel: user.kycLevel || "basic",
     kycSubmittedAt: user.kycSubmittedAt || null,
     kycReviewedAt: user.kycReviewedAt || null,
@@ -3923,7 +4001,7 @@ app.post("/api/transactions", requireAuth, idempotencyMiddleware, (req, res) => 
   // 🔹🔹 KYC ENFORCEMENT GOES HERE 🔹🔹
   const buyerUser = findUserByPhone(req.user.phone) || { kycLevel: req.user.kycLevel, kycStatus: req.user.kycStatus };
   ensureUserKycDefaults(buyerUser);
-  const kycLevel = getEffectiveKycLevel(buyerUser);
+  const kycLevel = tp76Kyc(buyerUser,tp76Role(req));
   const limits = KYC_LIMITS[kycLevel] || KYC_LIMITS.basic;
 
   // 1) Per-transaction limit
@@ -4459,7 +4537,7 @@ app.get("/api/transactions", requireAuth, async (req, res) => {
   // Explicit authoritative delivery projection. Never infer payment from a UI status.
   res.set('X-TutoPay-Service-Build','0.69');
   res.set('Cache-Control','private, no-store, max-age=0');
-  res.json(view.map(t=>t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:t));
+  res.json(view.filter(t=>tp76Visible(req,t)).map(t=>t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:t));
 });
 
 // Advance or update a transaction state
@@ -4965,7 +5043,7 @@ app.get("/api/requests", requireAuth, (req, res) => {
   }
   myReqs = myReqs.filter((rq) => !tpArchivedForUser(rq, req.user.phone));
 
-  res.json(myReqs);
+  res.json(myReqs.filter(r=>tp76Visible(req,r)));
 });
 
 // Personal Archive: canonical records are retained; only panel visibility changes.
@@ -4974,7 +5052,7 @@ app.get("/api/archive", requireAuth, (req, res) => {
   const archivedTransactions = transactions.filter((tx) => (String(tx.fromPhone) === phone || String(tx.toPhone) === phone) && tpArchivedForUser(tx, phone));
   const archivedRequests = requests.filter((rq) => (tpRequestPhoneMatches(rq.fromPhone, phone) || tpRequestPhoneMatches(rq.toPhone, phone)) && tpArchivedForUser(rq, phone));
   const archivedItems = items.filter((it) => String(it.sellerPhone || '') === phone && !!it.archivedAt);
-  res.json({ ok:true, transactions: archivedTransactions, requests: archivedRequests, items: archivedItems });
+  res.json({ ok:true, transactions: archivedTransactions.filter(t=>tp76Visible(req,t)), requests: archivedRequests.filter(r=>tp76Visible(req,r)), items: archivedItems.filter(i=>tp76Visible(req,i,'item')) });
 });
 
 app.post("/api/archive/:kind/:id", requireAuth, async (req, res) => {
@@ -7825,7 +7903,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   const userByPhone = phone => typeof findUserByPhone === 'function' ? findUserByPhone(String(phone||'')) : null;
   const profileFor = phone => {
     const user = userByPhone(phone);
-    return normalizePublicProfile(user && user.profile ? user.profile : {}, phone);
+    return user&&tp76CanUse(user,'service_provider')?tp76Profile(user,'service_provider'):normalizePublicProfile(user && user.profile ? user.profile : {}, phone);
   };
   const providerKind = phone => profileFor(phone).serviceProviderKind === 'company' ? 'company' : 'individual';
   const multiStreamEnabled = phone => !!profileFor(phone).serviceMultiStreamEnabled;
@@ -8671,7 +8749,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     r.adminNote=note||r.adminNote||'';r.updatedAt=nowIso();r.history.push({at:r.updatedAt,actor:req.user.phone,action,note});await persist('review',r);logAudit(req,'service_provider_review_action',{reviewId:r.id,providerPhone:r.providerPhone,streamId:r.streamId,action});res.json({ok:true,review:r,stream:{id:stream.id,name:stream.name,...streamScore(stream),suspended:!!stream.suspended,active:stream.active!==false}});
   });
 
-  app.get('/api/services/bookings',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();let mine;if(req.user.role==='admin')mine=bookings;else if(req.user.role==='seller'){const visible=new Set(pendingQueue(req.user.phone).slice(0,tp74QueueLimit(req.user.phone)).map(b=>String(b.id)));mine=bookings.filter(b=>tpRequestPhoneMatches(b.providerPhone,req.user.phone)&&(lower(b.status)!==PENDING||visible.has(String(b.id))));}else mine=bookings.filter(b=>tpRequestPhoneMatches(b.buyerPhone,req.user.phone));const output=mine.map(b=>{const s=streamById(b.streamId);const score=s?streamScore(s):null;const now=Date.now(),eligibleAt=Date.parse(b.completionEligibleAt||'');return{...b,serviceWorkflowStatus:b.status,workflowStatus:b.status,queuePosition:lower(b.status)===PENDING?queuePosition(b):null,queueLimit:tp74QueueLimit(b.providerPhone),deliveryEligible:['in_progress','completion_overdue','service_stale'].includes(lower(b.status))&&Number.isFinite(eligibleAt)&&now>=eligibleAt,stream:s?{id:s.id,streamNumber:tp74Number(s),name:s.name,roleLabel:s.roleLabel,avatarUrl:s.avatarUrl,stars:score.stars,scorePoints:score.points,provisional:score.provisional}:null};});const ordered=output.sort((a,b)=>{if(req.user.role==='seller'){const ap=lower(a.status)===PENDING,bp=lower(b.status)===PENDING;if(ap!==bp)return ap?-1:1;if(ap&&bp)return queueStableCompare(a,b);}return Date.parse(b.updatedAt||b.createdAt)-Date.parse(a.updatedAt||a.createdAt);});res.json({ok:true,bookings:ordered.slice(0,250)});});
+  app.get('/api/services/bookings',requireAuth,async(req,res)=>{await load().catch(()=>{});prune();let mine;if(req.user.role==='admin')mine=bookings;else if(req.user.role==='seller'){const visible=new Set(pendingQueue(req.user.phone).slice(0,tp74QueueLimit(req.user.phone)).map(b=>String(b.id)));mine=bookings.filter(b=>tpRequestPhoneMatches(b.providerPhone,req.user.phone)&&(lower(b.status)!==PENDING||visible.has(String(b.id))));}else mine=bookings.filter(b=>tpRequestPhoneMatches(b.buyerPhone,req.user.phone));const output=mine.filter(b=>tp76Visible(req,b)).map(b=>{const s=streamById(b.streamId);const score=s?streamScore(s):null;const now=Date.now(),eligibleAt=Date.parse(b.completionEligibleAt||'');return{...b,serviceWorkflowStatus:b.status,workflowStatus:b.status,queuePosition:lower(b.status)===PENDING?queuePosition(b):null,queueLimit:tp74QueueLimit(b.providerPhone),deliveryEligible:['in_progress','completion_overdue','service_stale'].includes(lower(b.status))&&Number.isFinite(eligibleAt)&&now>=eligibleAt,stream:s?{id:s.id,streamNumber:tp74Number(s),name:s.name,roleLabel:s.roleLabel,avatarUrl:s.avatarUrl,stars:score.stars,scorePoints:score.points,provisional:score.provisional}:null};});const ordered=output.sort((a,b)=>{if(req.user.role==='seller'){const ap=lower(a.status)===PENDING,bp=lower(b.status)===PENDING;if(ap!==bp)return ap?-1:1;if(ap&&bp)return queueStableCompare(a,b);}return Date.parse(b.updatedAt||b.createdAt)-Date.parse(a.updatedAt||a.createdAt);});res.json({ok:true,bookings:ordered.slice(0,250)});});
 
   app.post('/api/services/:itemCode/bookings',requireAuth,async(req,res)=>{try{await load();}catch(e){return res.status(503).json({error:'Could not load service scheduling. Please retry.'});}prune();if(req.user.role!=='buyer'&&req.user.role!=='admin')return res.status(403).json({error:'Only buyers can request a service booking.'});const item=itemByCode(req.params.itemCode);if(!isService(item)||item.archivedAt)return res.status(404).json({error:'Service listing not found.'});if(tp75SameAccount(req.user.phone,item.sellerPhone))return res.status(400).json({error:'You cannot request your own service.'});if(tp72ListingIssue(item))return res.status(409).json({error:'This service is temporarily unavailable while the provider corrects its delivery settings.',code:'SERVICE_LISTING_INVALID'});const state=snapshot(item);if(['paused','offline','suspended','setup_required','no_active_streams'].includes(state.status))return res.status(409).json({error:state.status==='paused'?'This service is paused.':state.status==='suspended'?'This provider is temporarily unavailable because service privileges are suspended.':state.status==='setup_required'?'This provider must complete staff/service-stream setup before taking bookings.':state.status==='no_active_streams'?'This provider currently has no active service staff available.':'This instant service is not live.'});const neededAt=normalizeServiceDate(req.body&&req.body.neededAt),location=clean(req.body&&req.body.location,180),scope=clean(req.body&&req.body.scope,600),clientLocationPin=normalizeLocationPin(req.body&&(req.body.serviceLocationPin||req.body.clientLocationPin),'client_gps');if(!neededAt||!Number.isFinite(serviceDateMs(neededAt))||!location||scope.length<10)return res.status(400).json({error:'Required time, location and a clear service description are required.'});const allowedFulfilmentMethods=serviceFulfilmentCapabilities(item);if(!allowedFulfilmentMethods.length)return res.status(409).json({error:'This service listing has incompatible delivery and operating settings. The provider must correct the listing before taking bookings.'});const preferredStreamId=clean(req.body?.preferredStreamId,120);if(preferredStreamId){const selected=eligibleStreams(item).find(s=>String(s.id)===preferredStreamId);const check=streamCanTake(selected,neededAt,serviceMinutes(item),Number(item.turnaroundMinutes||0),null);if(!check.ok)return res.status(409).json({error:selected?check.reason:'Selected stream is not available for this listing.'});}const tp65Reschedule=globalThis.__tp65RescheduleCheck?globalThis.__tp65RescheduleCheck(req,item,neededAt):{ok:true};if(tp65Reschedule.error)return res.status(tp65Reschedule.code||409).json({error:tp65Reschedule.error});const b={id:uuid(),itemCode:String(item.code),itemTitle:item.title,buyerPhone:req.user.phone,providerPhone:item.sellerPhone,neededAt,location,scope,clientLocationPin,durationMinutes:serviceMinutes(item),durationHours:serviceMinutes(item)/60,requestedDurationMinutes:serviceMinutes(item),turnaroundMinutes:Number(item.turnaroundMinutes||0),availabilityMode:availabilityMode(item),allowedFulfilmentMethods,fulfilmentMethod:allowedFulfilmentMethods.length===1?allowedFulfilmentMethods[0]:null,fulfilmentLocation:allowedFulfilmentMethods.length===1?fulfilmentLocationFor(item,{location},allowedFulfilmentMethods[0]):null,fulfilmentPin:allowedFulfilmentMethods.length===1?fulfilmentPinFor(item,{location,clientLocationPin},allowedFulfilmentMethods[0]):null,fulfilmentSelectedBy:allowedFulfilmentMethods.length===1?'system':null,fulfilmentAgreedAt:null,status:PENDING,queueSequence:nextProviderQueueSequence(item.sellerPhone),reservationExpiresAt:null,createdAt:nowIso(),updatedAt:nowIso(),reviewWindowStartedAt:null,responseDueAt:null,timedOutAt:null,proposedStartAt:null,agreedPrice:null,providerNote:'',preferredStreamId:preferredStreamId||null,preferredStreamName:preferredStreamId?tp74Label(streamById(preferredStreamId)):null,streamId:null,streamName:null,history:[{at:nowIso(),actor:'buyer',action:'booking_requested'}]};if(tp65Reschedule.parent){b.rescheduledFromBookingId=String(tp65Reschedule.parent.serviceBookingId||tp65Reschedule.parent.id);} saveRequestForBooking(b,item);bookings.push(b);await persist('booking',b);if(tp65Reschedule.parent)await globalThis.__tp65RescheduleFinish(tp65Reschedule.parent,b);prune();logAudit(req,'service_booking_requested',{bookingId:b.id,itemCode:item.code,providerPhone:item.sellerPhone});b.queuePosition=queuePosition(b);b.queueLimit=tp74QueueLimit(b.providerPhone);res.status(201).json({ok:true,booking:b,availability:snapshot(item)});});
 
@@ -15019,7 +15097,7 @@ try {
     try{
       const buyerUser=findUserByPhone(req.user.phone)||{kycLevel:req.user.kycLevel,kycStatus:req.user.kycStatus};
       ensureUserKycDefaults(buyerUser);
-      const kycLevel=getEffectiveKycLevel(buyerUser), limits=KYC_LIMITS[kycLevel]||KYC_LIMITS.basic;
+      const kycLevel=tp76Kyc(buyerUser,tp76Role(req)), limits=KYC_LIMITS[kycLevel]||KYC_LIMITS.basic;
       if(amount>limits.maxPerTx)return res.status(400).json({error:`Amount exceeds your per-transaction limit for your KYC level (${limits.maxPerTx} ZMW).`});
       const today=new Date().toISOString().slice(0,10);
       const todayTotal=(Array.isArray(transactions)?transactions:[]).filter(t=>t.fromPhone===req.user.phone&&typeof t.amount==='number'&&t.createdAt&&t.createdAt.startsWith(today)).reduce((sum,t)=>sum+t.amount,0);
@@ -15579,7 +15657,7 @@ try {
     try{
       const buyerUser=findUserByPhone(req.user.phone)||{kycLevel:req.user.kycLevel,kycStatus:req.user.kycStatus};
       ensureUserKycDefaults(buyerUser);
-      const kycLevel=getEffectiveKycLevel(buyerUser),limits=KYC_LIMITS[kycLevel]||KYC_LIMITS.basic;
+      const kycLevel=tp76Kyc(buyerUser,tp76Role(req)),limits=KYC_LIMITS[kycLevel]||KYC_LIMITS.basic;
       if(amount>limits.maxPerTx)return res.status(400).json({error:`Amount exceeds your per-transaction limit for your KYC level (${limits.maxPerTx} ZMW).`});
       const today=new Date().toISOString().slice(0,10);
       const todayTotal=(Array.isArray(transactions)?transactions:[]).filter(t=>tp62Phone(t.fromPhone)===tp62Phone(req.user.phone)&&typeof t.amount==='number'&&t.createdAt&&t.createdAt.startsWith(today)).reduce((sum,t)=>sum+t.amount,0);
