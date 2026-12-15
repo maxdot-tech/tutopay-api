@@ -1282,6 +1282,12 @@ async function dbEnsureSchema() {
       data JSONB NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS tutopay_tp77_notification_reads (
+      account_id TEXT NOT NULL,
+      notification_id TEXT NOT NULL,
+      read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (account_id, notification_id)
+    );
     CREATE TABLE IF NOT EXISTS tutopay_items (
       id TEXT PRIMARY KEY,
       code TEXT UNIQUE,
@@ -2356,8 +2362,14 @@ function tp76OwnRole(user,record,kind){
 function tp76MultiAccount(user){return tp76Enabled()&&tp75PublicAccount(user)&&!tp75Conflict(user)&&Object.values(user.masterAccount?.roles||{}).filter(r=>r.status==='active').length>1;}
 function tp76Visible(req,record,kind){const u=findUserByPhone(req.user.phone);return !tp76MultiAccount(u)||tp76OwnRole(u,record,kind)===tp76Role(req);}
 function tp76Guard(req,user){
-  if(!tp76MultiAccount(user))return '';
   const role=tp76Role(req),path=String(req.path||''),method=String(req.method||'GET').toUpperCase(),write=!['GET','HEAD','OPTIONS'].includes(method);
+  if(tp75PublicAccount(user)&&write){
+    const tmatch=path.match(/^\/api\/transactions\/([^/]+)\/(pay|payout|action)$/);
+    const bmatch=path.match(/^\/api\/services\/bookings\/([^/]+)\/(rating|payment-transaction(?:-v062)?|payment-prepare-v06[01]|status)$/);
+    const r=tmatch?transactions.find(x=>String(x.id)===tmatch[1]):bmatch?(globalThis.__tp65ClassicEngine?.bookings.find(x=>String(x.id)===bmatch[1])||requests.find(x=>String(x.serviceBookingId||x.id)===bmatch[1])):null;
+    if(r&&tp75SameAccount(r.buyerPhone||r.fromPhone,r.providerPhone||r.toPhone||r.sellerPhone))return 'Self-transaction requires staff review; ordinary payment and delivery actions are blocked.';
+  }
+  if(!tp76MultiAccount(user))return '';
   const denied='Switch to the appropriate commercial console for this action.';
   if(write&&/^\/api\/(?:tp25\/items|items)$/.test(path))return role==='seller' ? '' : denied;
   if(write&&path==='/api/tp54/services')return role==='service_provider'||tp76ProviderRole(user)===role?'':denied;
@@ -8764,7 +8776,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       if(action==='accept_reschedule'){const s=streamById(b.streamId);const check=streamCanTake(s,b.proposedRescheduleAt,bookingDurationMinutes(b),b.turnaroundMinutes,b.id);if(!check.ok)return res.status(409).json({error:check.reason});const rescheduleReason=b.rescheduleReason;b.previousStartAt=b.proposedStartAt;b.proposedStartAt=b.proposedRescheduleAt;b.proposedRescheduleAt=null;b.rescheduleProposedBy=null;b.clientReadyAt=null;b.providerStartDeadline=null;b.startGraceEndsAt=null;b.startWindowExpiredAt=null;b.startExpiryReason=null;b.buyerRescheduleRequestedAt=null;if(rescheduleReason==='payment_missed'){b.status='agreement_ready';b.reservationExpiresAt=iso(Date.now()+AGREEMENT_SLOT_RESERVATION_MS);b.paymentDueAt=null;b.transactionId=null;b.rescheduleReason=null;updateLinkedRequest(b,'accept');bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'payment_missed_reschedule_accepted'});}else if(rescheduleReason==='missed_start'){b.status='booked';b.rescheduleReason=null;b.startGraceEndsAt=iso(startWindowDeadlineMs(b));if(b.providerDefaultedAt){b.lastProviderDefaultedAt=b.providerDefaultedAt;b.providerDefaultedAt=null;}updateLinkedRequest(b,'paid_reschedule_confirmed');bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'missed_start_reschedule_accepted',newStartAt:b.proposedStartAt});}else{b.providerPostponements=Number(b.providerPostponements||0)+1;b.status='booked';b.startGraceEndsAt=iso(startWindowDeadlineMs(b));bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'provider_reschedule_accepted'});}}else if(action==='decline_reschedule'){const rescheduleReason=b.rescheduleReason;b.proposedRescheduleAt=null;b.rescheduleProposedBy=null;if(rescheduleReason==='payment_missed'){b.status='reschedule_required_payment';bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'payment_missed_reschedule_declined'});}else if(rescheduleReason==='missed_start'){b.status='start_window_expired';b.rescheduleReason=null;bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'missed_start_reschedule_declined'});}else{b.status=serviceDateMs(b.proposedStartAt)<=Date.now()?'awaiting_client_start':'booked';bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'provider_reschedule_declined'});}}else return res.status(400).json({error:'Choose accept_reschedule or decline_reschedule.'});
     } else return res.status(409).json({error:'No buyer response is required for this booking.'});b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'buyer',action});const tx=syncTx(b);await persist('booking',b);res.json({ok:true,booking:b,transaction:tx?{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)}:null,availability:snapshot(itemByCode(b.itemCode))});});
 
-  app.post('/api/services/bookings/:id/status',requireAuth,async(req,res)=>{try{await load();}catch(err){return res.status(503).json({error:'Service scheduling is unavailable. Please retry.'});}prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(!b)return res.status(404).json({error:'Booking not found.'});const action=lower(req.body&&req.body.action||req.body&&req.body.status),isBuyer=tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role==='buyer',isProvider=tpRequestPhoneMatches(req.user.phone,b.providerPhone)&&req.user.role==='seller',isAdmin=req.user.role==='admin';const st=lower(b.status),tx=txFor(b);if(b.disputeActive||tx&&(tx.disputeActive||lower(tx.status)==='disputed'))return res.status(409).json({error:'Service actions are paused while the issue is under review.'});
+  app.post('/api/services/bookings/:id/status',requireAuth,async(req,res)=>{try{await load();}catch(err){return res.status(503).json({error:'Service scheduling is unavailable. Please retry.'});}prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(b&&tp75PublicRole(tp76Role(req))&&tp75SameAccount(b.buyerPhone,b.providerPhone))return res.status(409).json({error:'Self-transaction requires staff review.'});if(!b)return res.status(404).json({error:'Booking not found.'});const action=lower(req.body&&req.body.action||req.body&&req.body.status),isBuyer=tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role==='buyer',isProvider=tpRequestPhoneMatches(req.user.phone,b.providerPhone)&&req.user.role==='seller',isAdmin=req.user.role==='admin';const st=lower(b.status),tx=txFor(b);if(b.disputeActive||tx&&(tx.disputeActive||lower(tx.status)==='disputed'))return res.status(409).json({error:'Service actions are paused while the issue is under review.'});
     if(['client_ready','provider_start','provider_delivered','client_completed','extension_propose','extension_accept','extension_decline','extension_cancel','extension_pay','extension_recheck','extension_payment_cancel','extension_settlement_review','extension_review_now'].includes(action)&&(!tx||lower(tx.paymentStatus)!=='paid'||b.servicePaymentReviewRequired||b.paymentVerificationRequired||['cancelled','canceled','refunded','partially_refunded','completed','released','settled','failed'].includes(lower(tx.status))||!globalThis.__tp68DeliveryView(tx).verified))return res.status(409).json({error:'A verified, active protected payment is required for service delivery.'});
     if(ov71Busy.has(b.id))return res.status(409).json({error:'Extension payment verification is in progress. Try again shortly.'});
     if(['extension_pay','extension_recheck','extension_payment_cancel'].includes(action)){
@@ -8803,7 +8815,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       if(!isProvider&&!isAdmin)return res.status(403).json({error:'Only the provider can propose a replacement time.'});if(!['booked','awaiting_client_start','awaiting_provider_start','reschedule_required_payment','start_window_expired','reschedule_pending_provider'].includes(st))return res.status(409).json({error:'This booking can no longer be rescheduled from the provider console.'});const paymentMissed=st==='reschedule_required_payment',missedStart=['start_window_expired','reschedule_pending_provider','awaiting_provider_start'].includes(st);const newStart=normalizeServiceDate(req.body&&req.body.newStartAt);if(!newStart||!Number.isFinite(serviceDateMs(newStart))||serviceDateMs(newStart)<=Date.now())return res.status(400).json({error:'Choose a valid future replacement time.'});const s=streamById(b.streamId),check=streamCanTake(s,newStart,bookingDurationMinutes(b),b.turnaroundMinutes,b.id);if(!check.ok)return res.status(409).json({error:check.reason});b.proposedRescheduleAt=newStart;b.rescheduleRequestedAt=nowIso();b.rescheduleReason=paymentMissed?'payment_missed':(missedStart?'missed_start':(b.rescheduleReason||'provider_request'));b.rescheduleProposedBy='provider';b.status='reschedule_pending_client';updateLinkedRequest(b,'provider_reschedule_proposed');bookingHistory(b).push({at:b.rescheduleRequestedAt,actor:'provider',action:paymentMissed?'payment_missed_reschedule_proposed':(missedStart?'missed_start_reschedule_proposed':'reschedule_requested'),newStartAt:newStart});
     } else return res.status(400).json({error:'That service action is not available.'});b.updatedAt=nowIso();syncTx(b);if(tx&&dbEnabled())dbUpsertTransaction(tx).catch(()=>{});await persist('booking',b);res.json({ok:true,booking:b,transaction:tx?{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)}:null,availability:snapshot(itemByCode(b.itemCode))});});
 
-  app.post('/api/services/bookings/:id/rating',requireAuth,async(req,res)=>{try{await load();}catch(err){return res.status(503).json({error:'Service scheduling is unavailable. Please retry.'});}prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(!b)return res.status(404).json({error:'Booking not found.'});if(!tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role!=='admin')return res.status(403).json({error:'Only the client can rate this service.'});const ratingTx=txFor(b);if(!ratingTx||lower(ratingTx.paymentStatus)!=='paid'||b.disputeActive||ratingTx.disputeActive||lower(ratingTx.status)!=='delivered'||b.servicePaymentReviewRequired||b.paymentVerificationRequired)return res.status(409).json({error:'Service rating requires an active, confirmed and undisputed service transaction.'});if(lower(b.status)!=='awaiting_rating')return res.status(409).json({error:'This booking is not awaiting a service rating.'});if(b.clientRatingSubmittedAt)return res.status(409).json({error:'This service has already been rated.'});const quality=Number(req.body&&req.body.quality),professionalism=Number(req.body&&req.body.professionalism||quality);if(![1,2,3,4,5].includes(quality)||![1,2,3,4,5].includes(professionalism))return res.status(400).json({error:'Choose a quality and professionalism rating from 1 to 5.'});b.clientRating={quality,professionalism,wouldUseAgain:req.body&&req.body.wouldUseAgain!==false,comment:clean(req.body&&req.body.comment,500),submittedAt:nowIso()};b.clientRatingSubmittedAt=b.clientRating.submittedAt;const scored=scoreBooking(b,b.clientRating);b.status='ready_for_release';b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'buyer',action:'service_rated',quality,professionalism,scoreDelta:scored.delta});const tx=syncTx(b);if(tx){tx.serviceClientRatingSubmittedAt=b.clientRatingSubmittedAt;tx.serviceReliabilityAdjustment=scored.delta;tx.serviceReliabilityScoreAfter=scored.stream.points;if(dbEnabled())dbUpsertTransaction(tx).catch(()=>{});}await persist('booking',b);logAudit(req,'service_rating_submitted',{bookingId:b.id,streamId:b.streamId,quality,delta:scored.delta,scoreAfter:scored.stream.points});res.json({ok:true,booking:b,transaction:tx?{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)}:null,reliability:scored,providerReliability:providerReliability(b.providerPhone)});});
+  app.post('/api/services/bookings/:id/rating',requireAuth,async(req,res)=>{try{await load();}catch(err){return res.status(503).json({error:'Service scheduling is unavailable. Please retry.'});}prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(!b)return res.status(404).json({error:'Booking not found.'});if(!tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role!=='admin')return res.status(403).json({error:'Only the client can rate this service.'});if(tp75SameAccount(b.buyerPhone,b.providerPhone))return res.status(403).json({error:'You cannot rate your own account.'});const ratingTx=txFor(b);if(!ratingTx||lower(ratingTx.paymentStatus)!=='paid'||b.disputeActive||ratingTx.disputeActive||lower(ratingTx.status)!=='delivered'||b.servicePaymentReviewRequired||b.paymentVerificationRequired)return res.status(409).json({error:'Service rating requires an active, confirmed and undisputed service transaction.'});if(lower(b.status)!=='awaiting_rating')return res.status(409).json({error:'This booking is not awaiting a service rating.'});if(b.clientRatingSubmittedAt)return res.status(409).json({error:'This service has already been rated.'});const quality=Number(req.body&&req.body.quality),professionalism=Number(req.body&&req.body.professionalism||quality);if(![1,2,3,4,5].includes(quality)||![1,2,3,4,5].includes(professionalism))return res.status(400).json({error:'Choose a quality and professionalism rating from 1 to 5.'});b.clientRating={quality,professionalism,wouldUseAgain:req.body&&req.body.wouldUseAgain!==false,comment:clean(req.body&&req.body.comment,500),submittedAt:nowIso()};b.clientRatingSubmittedAt=b.clientRating.submittedAt;const scored=scoreBooking(b,b.clientRating);b.status='ready_for_release';b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'buyer',action:'service_rated',quality,professionalism,scoreDelta:scored.delta});const tx=syncTx(b);if(tx){tx.serviceClientRatingSubmittedAt=b.clientRatingSubmittedAt;tx.serviceReliabilityAdjustment=scored.delta;tx.serviceReliabilityScoreAfter=scored.stream.points;if(dbEnabled())dbUpsertTransaction(tx).catch(()=>{});}await persist('booking',b);logAudit(req,'service_rating_submitted',{bookingId:b.id,streamId:b.streamId,quality,delta:scored.delta,scoreAfter:scored.stream.points});res.json({ok:true,booking:b,transaction:tx?{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)}:null,reliability:scored,providerReliability:providerReliability(b.providerPhone)});});
 
   load().catch(e=>console.error('[service-engine-v2] initial load failed:',e&&e.message?e.message:e));
   console.log('[TutoPay] Service Engine v2 loaded');
@@ -10924,6 +10936,10 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     const isBuyer = txBuyer(tx) === me && role === 'buyer';
     const isSeller = txSeller(tx) === me && role === 'seller';
     if (!isBuyer && !isSeller) return res.status(403).json({ error:'You can only rate your own completed transactions.' });
+    if(tp75SameAccount(txBuyer(tx),txSeller(tx)))return res.status(403).json({error:'You cannot rate your own account.'});
+    if(!tp76Visible(req,tx))return res.status(403).json({error:'Switch to the appropriate commercial console.'});
+    if(String(tx.paymentStatus||'').toLowerCase()!=='paid'||!['completed','released','settled','seller_paid'].includes(String(tx.status||'').toLowerCase()))return res.status(409).json({error:'Only confirmed paid and completed trades qualify for feedback.'});
+    if(isBuyer&&tp76IsService(tx))return res.status(409).json({error:'Use the existing service completion rating.'});
     if (!txIsCompleted(tx)) return res.status(400).json({ error:'You can only rate after the transaction is completed.' });
     if (txIsDisputed(tx)) return res.status(400).json({ error:'Ratings are paused for disputed transactions until review is complete.' });
     const ratings = ensureRatings(tx);
@@ -10932,14 +10948,14 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     const rating = clampStar(body.rating);
     if (!rating) return res.status(400).json({ error:'Rating must be between 1 and 5.' });
     const targetPhone = isBuyer ? txSeller(tx) : txBuyer(tx);
-    const targetRole = isBuyer ? 'seller' : 'buyer';
+    const targetRole = isBuyer ? (tp76IsService(tx)?'service_provider':'seller') : 'buyer';
 
     const rec = {
       id: uuid(),
       createdAt: nowIso(),
       txId: tx.id,
       raterPhone: me,
-      raterRole: role,
+      raterRole: tp76Role(req),
       targetPhone,
       targetRole,
       rating,
@@ -10955,9 +10971,9 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     };
     ratings.push(rec);
     tx.trustRatings = ratings;
-    tx.trustSummary = { ratingCount: ratings.length, buyerRated: ratings.some(r=>r.raterRole==='buyer'), sellerRated: ratings.some(r=>r.raterRole==='seller'), updatedAt: nowIso() };
+    tx.trustSummary = { ratingCount: ratings.length, buyerRated: ratings.some(r=>r.raterRole==='buyer'), sellerRated: ratings.some(r=>r.raterRole==='seller'||r.raterRole==='service_provider'), updatedAt: nowIso() };
+    if (dbEnabled()) { try { await dbUpsertTransaction(tx); } catch(e) { const index=ratings.indexOf(rec);if(index>=0)ratings.splice(index,1);tx.trustSummary={ratingCount:ratings.length,buyerRated:ratings.some(r=>r.raterRole==='buyer'),sellerRated:ratings.some(r=>r.raterRole==='seller'||r.raterRole==='service_provider'),updatedAt:nowIso()};return res.status(503).json({error:'Rating could not be saved. Please retry.'}); } }
     logAudit(req, 'trust_rating_submitted', { txId: tx.id, targetPhone, targetRole, rating, trustLevel: rec.trustLevel, wouldTradeAgain: rec.wouldTradeAgain });
-    if (dbEnabled()) { try { await dbUpsertTransaction(tx); } catch(_) {} }
     res.json({ ok:true, rating:safeRating(Object.assign({ txAmount:tx.amount, txStatus:tx.status }, rec)), myProfile:statsForPhone(me), targetProfile:statsForPhone(targetPhone) });
   });
 
@@ -11045,8 +11061,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
 
     for (const tx of (transactions || [])) {
       const buyer = nrTxBuyer(tx); const seller = nrTxSeller(tx);
-      const isBuyer = me && me === buyer;
-      const isSeller = me && me === seller;
+      const isBuyer = me && buyer && tpRequestPhoneMatches(me,buyer);
+      const isSeller = me && seller && tpRequestPhoneMatches(me,seller);
       const staff = nrIsStaff(role);
       if (!isBuyer && !isSeller && !staff) continue;
       const txId = tx.id;
@@ -11176,6 +11192,60 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       note:'Notifications are generated from live transaction, KYC, dispute, rating and reconciliation records. Receipts are evidence records, not proof that TutoPay held funds.'
     };
   }
+
+  // TP77: a master-account inbox. Derive alerts from authoritative records, not client-supplied roles.
+  function tp77Parties(r){return [r?.buyerPhone||r?.fromPhone,r?.providerPhone||r?.toPhone||r?.sellerPhone];}
+  function tp77Self(r){const [a,b]=tp77Parties(r);return !!(a&&b&&tp75SameAccount(a,b));}
+  function tp77RoleFor(user,r){const role=tp76OwnRole(user,r);return tp76CanUse(user,role)?role:null;}
+  function tp77Hash(v){return crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');}
+  function tp77Inbox(user,bookings,legacy=[]){
+    const rows=[],seen=new Set();
+    function add(r,kind,key,title,message,at,severity='info'){
+      const role=tp77RoleFor(user,r);if(!role||tp77Self(r)||r.archivedAt||(Array.isArray(r.archivedBy)&&r.archivedBy.some(p=>tpRequestPhoneMatches(p,user.phone))))return;
+      const target=String(r.id||'');if(!target)return;
+      const id='tp77:'+tp77Hash([role,kind,target,key]);if(seen.has(id))return;seen.add(id);
+      rows.push({id,consoleRole:role,targetKind:kind,targetId:target,title,message,createdAt:at||r.createdAt||null,severity,category:kind,actionLabel:'View',read:false});
+    }
+    for(const n of legacy){const tx=transactions.find(t=>String(t.id)===String(n.txId));if(!tx)continue;
+      // Service lifecycle has its own stage notices; retain payment and dispute/overrun alerts.
+      if(tp76IsService(tx)&&(/:buyer:action-needed:|:seller:new|:seller:completed|:rating:request:/.test(n.id)))continue;
+      add(tx,'transaction',n.id,n.title,n.message,n.createdAt,n.severity);
+    }
+    for(const r of requests){if(r.serviceBookingId||r.archivedAt)continue;const role=tp77RoleFor(user,r);if(!role)continue;
+      const buyer=role==='buyer',other=buyer?'seller':'buyer',title=r.itemSnapshot?.title||'Product request',last=r.negotiation?.lastAction,notes=Array.isArray(r.notesThread)?r.notesThread:[],note=notes.filter(x=>x.actor===other).slice(-1)[0];
+      if(last&&last.actor===other)add(r,'request',['neg',last.action,last.at,last.round,last.amount],'Negotiation update',title,last.at||r.repliedAt);
+      if(note)add(r,'request',['note',note.id||note.at||note.text],'New request note',title,note.at);
+      if(!buyer&&!r.reply&&['open','pending','new'].includes(String(r.status||'open').toLowerCase()))add(r,'request','request','New buyer request',title,r.createdAt);
+      if(buyer&&r.reply)add(r,'request',['reply',r.repliedAt||r.reply],'Seller replied',title,r.repliedAt||r.updatedAt);
+    }
+    const buyerStages={awaiting_buyer:'Provider sent service terms',agreement_ready:'Protected payment required',payment_pending:'Service payment pending',booked:'Service booked',awaiting_client_start:'Service ready for your authorization',in_progress:'Provider started the service',provider_delivered:'Confirm service completion',awaiting_rating:'Rate your service',ready_for_release:'Confirm and release',declined:'Service request declined',timed_out:'Service request timed out',payment_window_expired:'Payment window expired',reschedule_required_payment:'Reschedule your service',reschedule_pending_client:'Review proposed reschedule',start_window_expired:'Service start window expired',service_resolution_review:'Service referred for review',service_stale:'Service needs resolution'};
+    const providerStages={pending_provider:'New service request',pending:'New service request',reschedule_pending_provider:'Review reschedule request',start_window_expired:'Service start window expired',service_resolution_review:'Service referred for review',awaiting_provider_start:'Client authorized commencement',agreement_ready:'Buyer accepted your terms',payment_pending:'Buyer started payment',booked:'Service booked',awaiting_rating:'Client confirmed completion',ready_for_release:'Waiting for release',cancelled:'Client cancelled service request',service_stale:'Service needs resolution',completion_overdue:'Service overdue'};
+    for(const b of bookings){const role=tp77RoleFor(user,b);if(!role)continue;const st=String(b.status||'').toLowerCase(),label=(role==='buyer'?buyerStages:providerStages)[st];const tx=transactions.find(t=>String(t.id)===String(b.transactionId||'')&&String(t.serviceBookingId)===String(b.id));
+      if(label){const target=tx&& !['pending','pending_provider','awaiting_buyer','agreement_ready','declined','cancelled','timed_out','payment_window_expired','reschedule_required_payment','reschedule_pending_client','reschedule_pending_provider'].includes(st)?tx:b;
+        add(target,target===tx?'transaction':'booking',['booking',b.id,st,b.proposedStartAt||b.neededAt||'',st==='awaiting_buyer'?b.agreedPrice:null],label,b.itemTitle||'Service booking',b.updatedAt||b.createdAt, /stale|overdue|expired/.test(st)?'warn':'info');}
+    }
+    return rows.sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||''))||a.id.localeCompare(b.id));
+  }
+  function tp77Reputation(phone,role,bookings){
+    const done=new Set(),ratings=new Map();
+    function add(key,value){if(!ratings.has(key)&&Number.isInteger(value)&&value>=1&&value<=5)ratings.set(key,value);}
+    for(const t of transactions){const [buyer,seller]=tp77Parties(t);if(!buyer||!seller||tp77Self(t)||t.disputeActive||String(t.paymentStatus).toLowerCase()!=='paid'||!['completed','released','settled','seller_paid'].includes(String(t.status).toLowerCase()))continue;
+      const service=tp76IsService(t),side=role==='buyer'?'buyer':service?'service_provider':'seller';if(role!==side||!tpRequestPhoneMatches(phone,role==='buyer'?buyer:seller))continue;
+      const key=String(t.id);done.add(key);
+      if(service&&role==='service_provider'){const b=bookings.find(x=>String(x.id)===String(t.serviceBookingId)&&String(x.transactionId)===key&&tpRequestPhoneMatches(x.buyerPhone,buyer)&&tpRequestPhoneMatches(x.providerPhone,seller));if(b&&!b.disputeActive&&b.clientRatingSubmittedAt)add(key,Number(b.clientRating?.quality));continue;}
+      for(const r of Array.isArray(t.trustRatings)?t.trustRatings:[]){if(tpRequestPhoneMatches(r.targetPhone,phone)&&tpRequestPhoneMatches(r.raterPhone,role==='buyer'?seller:buyer))add(key,Number(r.rating));}
+    }
+    const values=[...ratings.values()];return {role,completed:done.size,ratingCount:values.length,averageRating:values.length?Math.round(10*values.reduce((a,b)=>a+b,0)/values.length)/10:null,provisional:values.length<3};
+  }
+  function tp77Account(req){const u=findUserByPhone(req.user.phone);return tp76Enabled()&&tp75PublicAccount(u)&&!tp75Conflict(u)&&u.masterAccount&&tp76CanUse(u,tp76Role(req))?u:null;}
+  async function tp77Bookings(){const e=globalThis.__tp65ClassicEngine;if(!e)throw Error('Service engine unavailable');await e.load();return e.bookings;}
+  async function tp77Rows(req,u){const bookings=await tp77Bookings();const rows=tp77Inbox(u,bookings,nrNotificationsFor(req));const result=await _pgPool.query('SELECT notification_id FROM tutopay_tp77_notification_reads WHERE account_id=$1 AND notification_id=ANY($2::text[])',[u.masterAccount.id,rows.map(n=>n.id)]);const read=new Set(result.rows.map(x=>x.notification_id));return rows.map(n=>({...n,read:read.has(n.id)}));}
+  function tp77Route(fn){return async(req,res)=>{const u=tp77Account(req);if(!u)return res.status(403).json({error:'A ready public sandbox master account is required.'});res.set('Cache-Control','private, no-store');try{await fn(req,res,u);}catch(e){console.warn('[TP77]',e.message);return res.status(503).json({error:'Account activity is temporarily unavailable. Please retry.'});}};}
+  app.get('/api/tp77/account-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:true,version:'0.77',storage:dbEnabled()?'postgres':'memory',roleSwitching:tp76Enabled(),crossRoleInbox:tp76Enabled(),roleReputation:true,staffRolesSeparated:true});});
+  app.get('/api/tp77/notifications',requireAuth,tp77Route(async(req,res,u)=>{const rows=await tp77Rows(req,u),unread=rows.filter(n=>!n.read),counts={buyer:0,seller:0,service_provider:0};for(const n of unread)counts[n.consoleRole]++;const limit=Math.max(1,Math.min(200,Number(req.query.limit)||80));res.json({ok:true,unreadCount:unread.length,counts,notifications:rows.slice(0,limit)});}));
+  app.post('/api/tp77/notifications/read',requireAuth,tp77Route(async(req,res,u)=>{const rows=await tp77Rows(req,u),ids=req.body?.all===true?rows.map(n=>n.id):[String(req.body?.id||'')];if(req.body?.all!==true&&!rows.some(n=>n.id===ids[0]))return res.status(404).json({error:'Notification no longer available.'});await _pgPool.query('INSERT INTO tutopay_tp77_notification_reads(account_id,notification_id) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING',[u.masterAccount.id,ids]);res.json({ok:true,count:ids.length});}));
+  app.get('/api/tp77/reputation/me',requireAuth,tp77Route(async(req,res,u)=>{const b=await tp77Bookings();res.json({ok:true,profiles:['buyer','seller','service_provider'].filter(r=>tp76CanUse(u,r)).map(r=>tp77Reputation(u.phone,r,b))});}));
+  app.get('/api/tp77/reputation/listing/:code',requireAuth,tp77Route(async(req,res,u)=>{const item=findItem(req.params.code)||items.find(i=>String(i.id)===String(req.params.code));if(!item||item.archivedAt)return res.status(404).json({error:'Listing unavailable.'});const role=tp76IsService(item)?'service_provider':'seller';res.json({ok:true,profile:tp77Reputation(item.sellerPhone,role,await tp77Bookings())});}));
 
   app.get('/api/notifications', requireAuth, (req,res)=>{
     const all = nrNotificationsFor(req);
