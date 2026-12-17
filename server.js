@@ -4549,7 +4549,7 @@ app.get("/api/transactions", requireAuth, async (req, res) => {
   // Explicit authoritative delivery projection. Never infer payment from a UI status.
   res.set('X-TutoPay-Service-Build','0.69');
   res.set('Cache-Control','private, no-store, max-age=0');
-  res.json(view.filter(t=>tp76Visible(req,t)).map(t=>t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:t));
+  res.json(view.filter(t=>tp76Visible(req,t)).map(t=>{const result=t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:{...t};const party=tpRequestPhoneMatches(req.user.phone,t.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,t.toPhone)?'seller':null;const c=globalThis.__tpIssueCaseStore?.get(`CASE-${t.id}`)?.tp80;if(party&&c&&t.disputeActive&&c.disputeId===String(t.dispute?.id||t.dispute?.openedAt||'')){result.case80={status:c.status,openRequests:c.requests.filter(r=>r.party===party&&r.status==='open'&&Date.parse(r.dueAt)>Date.now()).length};}return result;}));
 });
 
 // Advance or update a transaction state
@@ -7100,6 +7100,7 @@ app.get('/api/admin/export/issues-approvals.csv', requireAuth, requireIssuesDesk
       const now = Date.now();
       for (const [caseId, st] of issueCaseStore.entries()){
         if (!st) continue;
+        if (st.tp80 || tp80Busy.has(String(st.txId))) continue; // managed cases use separate review deadlines; do not race case commits
         const status = String(st.status||'').toLowerCase();
         if (status === 'resolved' || status === 'closed') continue;
 
@@ -7236,7 +7237,8 @@ function requireIssuesDesk(req,res,next){
       severity: st.severity || st.priority || calcPriority(tx),
       sourceType: st.sourceType,
       sourceRef: st.sourceRef,
-      status: latestAction?.nextStatus || st.status || 'new',
+      status: (st.tp80 && st.tp80.disputeId===String(tx.dispute?.id||tx.dispute?.openedAt||'') ? st.tp80.status : null) || latestAction?.nextStatus || st.status || 'new',
+      pendingAdminApproval: !!st.pendingAdminApproval,
       priority: st.priority || calcPriority(tx),
       assignedTo: st.assignedTo || null,
       assignedAt: st.assignedAt || null,
@@ -7463,6 +7465,7 @@ function requireIssuesDesk(req,res,next){
   app.post('/api/issues/cases/:caseId/assign', requireAuth, requireIssuesDesk, async (req,res)=>{
     const got = getIssueCaseAndTx(req.params.caseId);
     if (got.err) return res.status(404).json({ error: got.err });
+    if (tp80Busy.has(String(got.tx.id)) || (got.state?.tp80 && got.state.tp80.disputeId===String(got.tx.dispute?.id||got.tx.dispute?.openedAt||''))) return res.status(409).json({error:'Use the v0.80 staff workspace for this managed case.'});
     const st = issueCaseStore.get(got.c.caseId);
     const actorRole = String(req.user.role || '').toLowerCase();
     const requestedPhone = String((req.body||{}).toPhone || '').trim();
@@ -7489,6 +7492,7 @@ function requireIssuesDesk(req,res,next){
   app.post('/api/issues/cases/:caseId/release-assignment', requireAuth, requireIssuesDesk, async (req,res)=>{
     const got = getIssueCaseAndTx(req.params.caseId);
     if (got.err) return res.status(404).json({ error:got.err });
+    if (tp80Busy.has(String(got.tx.id)) || (got.state?.tp80 && got.state.tp80.disputeId===String(got.tx.dispute?.id||got.tx.dispute?.openedAt||''))) return res.status(409).json({error:'Use the v0.80 staff workspace for this managed case.'});
     const st = issueCaseStore.get(got.c.caseId);
     const actorRole = String(req.user.role || '').toLowerCase();
     const note = String((req.body||{}).note || '').trim();
@@ -7564,6 +7568,7 @@ function requireIssuesDesk(req,res,next){
 app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, async (req,res)=>{
     const got = getIssueCaseAndTx(req.params.caseId);
     if (got.err) return res.status(404).json({ error: got.err });
+    if (tp80Busy.has(String(got.tx.id)) || (got.state?.tp80 && got.state.tp80.disputeId===String(got.tx.dispute?.id||got.tx.dispute?.openedAt||''))) return res.status(409).json({error:'Use the v0.80 staff workspace for this managed case.'});
     const body = req.body || {};
     const actionType = String(body.actionType || '').trim();
     const policyCode = String(body.policyCode || '').trim().toUpperCase();
@@ -7723,6 +7728,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   app.post('/api/issues/cases/:caseId/admin/approve', requireAuth, requireAdmin, async (req,res)=>{
     const got = getIssueCaseAndTx(req.params.caseId);
     if (got.err) return res.status(404).json({ error: got.err });
+    if (tp80Busy.has(String(got.tx.id)) || (got.state?.tp80 && got.state.tp80.disputeId===String(got.tx.dispute?.id||got.tx.dispute?.openedAt||''))) return res.status(409).json({error:'Use the v0.80 staff workspace for this managed case.'});
     const st = issueCaseStore.get(got.c.caseId) || got.c;
     const note = String((req.body||{}).note || '').trim();
 
@@ -7786,6 +7792,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   app.post('/api/issues/cases/:caseId/admin/reject', requireAuth, requireAdmin, async (req,res)=>{
     const got = getIssueCaseAndTx(req.params.caseId);
     if (got.err) return res.status(404).json({ error: got.err });
+    if (tp80Busy.has(String(got.tx.id)) || (got.state?.tp80 && got.state.tp80.disputeId===String(got.tx.dispute?.id||got.tx.dispute?.openedAt||''))) return res.status(409).json({error:'Use the v0.80 staff workspace for this managed case.'});
     const st = issueCaseStore.get(got.c.caseId) || got.c;
     const note = String((req.body||{}).note || '').trim();
 
@@ -7815,6 +7822,95 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     logAudit(req, 'issues_admin_rejected', { caseId: got.c.caseId, txId: got.tx.id });
     return res.json({ ok:true, action: entry, case: ensureIssueCaseForTx(got.tx) });
   });
+
+
+  // v0.80: controlled case workflow on the existing Classic case and action tables.
+  // Decisions are recorded, never executed as money movement in this release.
+  const tp80Busy=globalThis.__tp80CaseBusy=new Set();
+  const tp80Enabled=()=>tp79Enabled()&&String(process.env.TP80_CASE_WRITES||'true').toLowerCase()!=='false';
+  const tp80Clean=(v,max=2000)=>typeof v==='string'?v.trim().slice(0,max):'';
+  const tp80Clone=x=>JSON.parse(JSON.stringify(x));
+  const tp80Same=(a,b)=>!!a&&!!b&&tpRequestPhoneMatches(a,b);
+  const tp80Open=tx=>!!tx.disputeActive&&!!tx.dispute&&!tx.dispute.resolvedAt&&String(tx.status)==='disputed'&&['pending_admin_review','seller_disagreed'].includes(String(tx.dispute.status));
+  const tp80Managed=(tx,st)=>!!st.tp80&&st.tp80.disputeId===String(tx.dispute?.id||tx.dispute?.openedAt||'');
+  const tp80LegacyPending=(tx,st)=>!!st.pendingAdminApproval||!!st.recommendation&&['awaiting_admin_approval','awaiting_admin_decision'].includes(String(st.status))||['awaiting_admin_decision','awaiting_finance_execution','resolved'].includes(String(tx.caseReview?.status))||(tx.caseReview?.requests||[]).some(r=>r.status==='open');
+  function tp80Options(tx,st,req){
+    if(!tp80Enabled()||!tp80Open(tx)||tp80Busy.has(String(tx.id)))return [];
+    const role=req.tp79Staff?.department,owned=tp80Same(st.assignedTo,req.user.phone),managed=tp80Managed(tx,st),s=st.tp80;
+    if(!managed){if(tp80LegacyPending(tx,st))return [];return role==='risk'&&(!st.assignedTo||owned)?['claim']:[];}
+    if(s.decision)return [];
+    if(role==='admin')return s.recommendation&&s.status==='awaiting_admin_approval'&&!tp80Same(s.recommendation.byPhone,req.user.phone)?['approve','return']:[];
+    if(role!=='risk')return [];
+    if(!st.assignedTo)return ['claim'];if(!owned||s.status==='awaiting_admin_approval')return [];
+    const actions=['release','note'];const pending=s.requests.some(r=>r.status==='open');
+    if(['buyer','seller'].some(p=>!s.requests.some(r=>r.party===p&&r.status==='open')&&s.requests.filter(r=>r.party===p).length<2))actions.push('request');
+    if(!pending)actions.push('recommend');
+    if(pending&&s.requests.some(r=>r.status==='open'&&Date.parse(r.dueAt)<=Date.now()))actions.push('close_expired');
+    return actions;
+  }
+  function tp80Revision(tx,st){return crypto.createHash('sha256').update(JSON.stringify([st.assignedTo,st.status,st.updatedAt,st.tp80||null,tx.dispute?.id,tx.dispute?.status,tx.disputeActive,tx.status,tx.paymentStatus,tx.disputeDocs?.map(d=>d.id||d.filename)])).digest('hex');}
+  function tp80Booking(tx){const b=globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId));if(!b)return null;const o=b.overrun70;return {...tp79Pick(b,['id','streamId','streamName','status','proposedStartAt','actualStartedAt','expectedCompletionAt','completionEligibleAt','completionGraceEndsAt','providerDeliveredAt','clientCompletedAt']),overrun:o?{...tp79Pick(o,['originalPrice','extraCharge','discount','staleAt','resolveBy','reviewDueAt','reviewReason','settlementReviewRequired']),extensions:tp79Rows(o.extensions,['id','kind','type','status','minutes','extraMinutes','amount','charge','credit','createdAt','approvedAt'],20)}:null};}
+  function tp80DocId(c,d,i){return String(d.id||`${c.caseId}-doc-${i+1}`);}
+  function tp80Detail(got,req){const {tx,c,state:st}=got;const d=tx.dispute||{},s=tp80Managed(tx,st)?st.tp80:null;return {case:{...tp79Pick(c,['caseId','txId','complaintCategory','priority','assignedTo','slaDeadlineAt','createdAt','updatedAt','reasonCode','reasonText']),status:s?.status||c.status},transaction:{...tp79Pick(tx,['id','itemCode','status','paymentStatus','amount','currency','createdAt','paidAt','serviceBookingId','serviceStreamName']),type:tp76IsService(tx)?'service':'product',buyer:tp79Masked(tx.fromPhone),counterparty:tp79Masked(tx.toPhone)},complaint:{...tp79Pick(d,['type','openedBy','openedAt','reasonText','reasonCode','status']),sellerDecision:tp79Pick(d.sellerDecision,['decision','reasonCode','reasonText','decidedAt'])},service:tp80Booking(tx),legacyRequests:(tx.caseReview?.requests||[]).slice(-30).map(r=>({...tp79Pick(r,['targetParty','instruction','status','requestedAt','dueAt']),response:tp79Pick(r.response,['note','at'])})),legacyRecommendation:st.recommendation?tp79Pick(st.recommendation,['outcome','note','at','byRole']):null,workflow:s?{status:s.status,requests:s.requests,recommendation:s.recommendation||null,decision:s.decision||null}:null,evidence:(tx.disputeDocs||[]).slice(0,100).map((d,i)=>({id:tp80DocId(c,d,i),name:tp80Clean(d.name||d.originalname||d.filename,200)||'Evidence',type:tp80Clean(d.mimetype||d.mimeType,100),uploadedAt:d.uploadedAt||null,uploadedBy:tp79Masked(d.uploadedByPhone||d.byPhone),size:Number(d.size)||null})),timeline:tp79Rows(buildIssueTimeline(tx,c.caseId).slice(-150),['timestamp','phase','source','detail','actorRole','nextStatus'],150),allowed:tp80Options(tx,st,req),revision:tp80Revision(tx,st)};}
+  function tp80Error(status,message){throw Object.assign(Error(message),{status});}
+  function tp80Plan(tx,st,req,body){
+    const action=String(body.action||''),note=tp80Clean(body.note),at=nowIso(),actor=req.user,department=req.tp79Staff.department;
+    if(body.revision!==tp80Revision(tx,st))tp80Error(409,'Case changed. Reopen the record and review its latest state.');
+    if(!tp80Options(tx,st,req).includes(action))tp80Error(409,'This action is not available for your role or case state.');
+    if(action!=='claim'&&note.length<5)tp80Error(400,'Enter a clear reason or instruction (at least 5 characters).');
+    const next=tp80Clone(st);let s=next.tp80;
+    if(action==='claim'){
+      if(!tp80Managed(tx,st))s=next.tp80={disputeId:String(tx.dispute.id||tx.dispute.openedAt||''),status:'in_review',requests:[],recommendation:null,decision:null};
+      next.assignedTo=actor.phone;next.assignedRole='risk_agent';next.assignedAt=at;s.status=s.requests.some(r=>r.status==='open')?'awaiting_evidence':'in_review';
+    }else if(action==='release'){next.assignedTo=null;next.assignedRole=null;next.assignedAt=null;}
+    else if(action==='request'){
+      const target=String(body.party||''),hours=Number(body.hours);if(!['buyer','seller','both'].includes(target)||![24,48,72].includes(hours))tp80Error(400,'Select the party and a 24, 48 or 72 hour deadline.');
+      const parties=target==='both'?['buyer','seller']:[target];for(const party of parties){if(s.requests.some(r=>r.party===party&&r.status==='open')||s.requests.filter(r=>r.party===party).length>=2)tp80Error(409,'This party already has an open request or has used both evidence rounds.');}
+      for(const party of parties)s.requests.push({id:uuid(),party,instruction:note,status:'open',requestedAt:at,dueAt:new Date(Date.parse(at)+hours*3600000).toISOString(),response:null});s.status='awaiting_evidence';
+    }else if(action==='close_expired'){for(const r of s.requests)if(r.status==='open'&&Date.parse(r.dueAt)<=Date.now()){r.status='expired';r.closedAt=at;}s.status=s.requests.some(r=>r.status==='open')?'awaiting_evidence':'in_review';}
+    else if(action==='recommend'){
+      const outcome=String(body.outcome||'');if(!['refund','reject','settlement_review'].includes(outcome))tp80Error(400,'Choose a valid recommendation.');
+      s.recommendation={outcome,note,at,byPhone:actor.phone,byRole:actor.role};s.status='awaiting_admin_approval';next.pendingAdminApproval=true;
+    }else if(action==='return'){
+      s.lastReturned={note,at,byRole:actor.role,previousRecommendation:s.recommendation};s.recommendation=null;s.status='in_review';next.pendingAdminApproval=false;
+    }else if(action==='approve'){
+      // Deliberately no legacy admin_execute_* action, no refund signal and no release of holds.
+      s.decision={outcome:s.recommendation.outcome,note,at,byPhone:actor.phone,byRole:actor.role,execution:'not_authorized_for_execution'};s.status='decision_recorded_pending_resolution';next.pendingAdminApproval=false;next.outcomeCode='decision_recorded_pending_resolution';
+    }
+    next.status=s.status;next.updatedAt=at;const entry={id:uuid(),timestamp:at,caseId:st.caseId,txId:tx.id,actionType:'tp80_'+action,policyCode:'TP80',note:note||'Risk case claimed.',actorPhone:actor.phone,actorRole:actor.role,nextStatus:s.status};return {next,entry};
+  }
+  // Persist the case, action and audit together. Case records stay in the Classic tables.
+  async function tp80Commit(tx,st,plan,req){
+    const {next,entry}=plan,client=await _pgPool.connect();const audit={id:uuid(),timestamp:entry.timestamp,ip:req.ip,userPhone:req.user.phone,userRole:req.user.role,eventType:'tp80_case_action',details:{caseId:st.caseId,txId:tx.id,action:entry.actionType,status:next.status}};
+    try{await client.query('BEGIN');await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',[String(st.caseId)]);
+      const q=await client.query('SELECT data FROM tutopay_issue_cases WHERE case_id=$1 FOR UPDATE',[st.caseId]);const saved=q.rows[0]?.data;
+      if(!saved&&st.tp80)tp80Error(409,'Stored case record unavailable.');
+      if(saved&&(JSON.stringify(saved.tp80||null)!==JSON.stringify(st.tp80||null)||String(saved.assignedTo||'')!==String(st.assignedTo||'')||!!saved.pendingAdminApproval!==!!st.pendingAdminApproval)){
+        // JSONB object key ordering is not stable; compare using a database JSONB equality check instead.
+        const equal=await client.query('SELECT (($1::jsonb -> \'tp80\') IS NOT DISTINCT FROM ($2::jsonb -> \'tp80\')) AS same',[JSON.stringify(saved),JSON.stringify(st)]);
+        if(!equal.rows[0]?.same||String(saved.assignedTo||'')!==String(st.assignedTo||'')||!!saved.pendingAdminApproval!==!!st.pendingAdminApproval)tp80Error(409,'Case changed in storage. Refresh or restart the workspace before trying again.');
+      }
+      const t=await client.query('SELECT data FROM tutopay_transactions WHERE id=$1 FOR UPDATE',[String(tx.id)]);const persisted=t.rows[0]?.data;
+      if(!persisted||!tp80Open(persisted)||String(persisted.dispute?.id||persisted.dispute?.openedAt||'')!==String(tx.dispute?.id||tx.dispute?.openedAt||''))tp80Error(409,'The stored transaction is no longer eligible for this case action.');
+      await client.query('INSERT INTO tutopay_issue_cases(case_id,tx_id,data,updated_at) VALUES($1,$2,$3::jsonb,NOW()) ON CONFLICT(case_id) DO UPDATE SET data=EXCLUDED.data,updated_at=NOW()',[st.caseId,String(tx.id),JSON.stringify(next)]);
+      await client.query('INSERT INTO tutopay_issue_actions(id,ts,case_id,tx_id,action_type,policy_code,data) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)',[entry.id,entry.timestamp,st.caseId,String(tx.id),entry.actionType,entry.policyCode,JSON.stringify(entry)]);
+      await client.query('INSERT INTO tutopay_audit(id,ts,data) VALUES($1,$2,$3::jsonb)',[audit.id,audit.timestamp,JSON.stringify(audit)]);
+      await client.query('COMMIT');issueCaseStore.set(st.caseId,next);issueActions.push(entry);auditLog.push(audit);if(auditLog.length>1000)auditLog.shift();
+    }catch(e){await client.query('ROLLBACK').catch(()=>{});throw e;}finally{client.release();}
+  }
+  function tp80Staff(req,res,next){return tp79Current(req,res,()=>['admin','risk'].includes(req.tp79Staff.department)?next():res.status(403).json({error:'Admin or Risk only.'}));}
+  const tp80Guarded=fn=>async(req,res)=>{try{await fn(req,res);}catch(e){if(!e.status)console.error('[tp80]',e.message);return res.status(e.status||503).json({error:e.status?e.message:'Case storage unavailable; no success confirmed. Refresh before retrying.'});}};
+  function tp80Get(id){const got=getIssueCaseAndTx(id);if(got.err)tp80Error(404,'Case not found.');return got;}
+  async function tp80Lock(got,fn){const id=String(got.tx.id);if(tp80Busy.has(id))tp80Error(409,'Another case action is in progress. Refresh shortly.');tp80Busy.add(id);try{return await fn();}finally{tp80Busy.delete(id);}}
+  app.get('/api/tp80/staff-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.80',storage:dbEnabled()?'postgres':'unavailable',paymentMode:PAYMENTS_MODE,caseWrites:tp80Enabled(),decisionExecution:false});});
+  app.get('/api/tp80/staff/case/:id',tp80Staff,tp80Guarded(async(req,res)=>res.json(tp80Detail(tp80Get(req.params.id),req))));
+  app.post('/api/tp80/staff/case/:id/action',tp80Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);const plan=tp80Plan(got.tx,got.state,req,req.body||{});await tp80Lock(got,()=>tp80Commit(got.tx,got.state,plan,req));return res.json(tp80Detail(tp80Get(req.params.id),req));}));
+  app.get('/api/tp80/staff/decisions',tp79Current,tp80Guarded(async(req,res)=>{if(!['admin','finance','accounts'].includes(req.tp79Staff.department))tp80Error(403,'Department not authorized.');const rows=issueCaseList().flatMap(c=>{const got=tp80Get(c.caseId),s=got.state.tp80;if(!tp80Managed(got.tx,got.state)||!s?.decision)return [];return [{caseId:c.caseId,txId:c.txId,status:s.status,outcome:s.decision.outcome,decidedAt:s.decision.at,amount:c.amount,currency:c.currency,service:tp76IsService(got.tx),note:s.decision.note,execution:s.decision.execution}];});res.json({rows:rows.slice(0,500),total:rows.length,note:'Recorded decisions only. No Finance instruction, payout or refund has been authorized for execution.'});}));
+  app.get('/api/tp80/staff/case/:id/evidence/:docId',tp80Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);const d=(got.tx.disputeDocs||[]).find((d,i)=>tp80DocId(got.c,d,i)===req.params.docId);if(!d)tp80Error(404,'Evidence not found.');const name=String(d.filename||'');let remote;try{const u=new URL(d.url||'');if(u.protocol==='https:'&&u.hostname==='res.cloudinary.com'&&!u.username&&!u.password&&!u.port)remote=u.href;}catch(_){};logAudit(req,'tp80_evidence_access',{caseId:got.c.caseId,txId:got.tx.id,docId:req.params.docId});if(remote)return res.json({kind:'external',url:remote});if(!name||name!==path.basename(name)||!fs.existsSync(path.join(uploadDir,name)))tp80Error(404,'Evidence file unavailable.');res.set('Content-Type','application/octet-stream');return res.download(path.join(uploadDir,name),'evidence-'+String(req.params.docId).replace(/[^a-z0-9_-]/gi,'').slice(0,70));}));
+  function tp80Participant(req,got){const u=findUserByPhone(req.user.phone);if(!tp75PublicAccount(u)||tp75Conflict(u)||tp76OwnRole(u,got.tx)!==tp76Role(req))tp80Error(403,'Open the matching commercial console.');const buyer=tp80Same(req.user.phone,got.tx.fromPhone),seller=tp80Same(req.user.phone,got.tx.toPhone);if(buyer===seller)tp80Error(403,'Only a distinct transaction participant can respond.');return buyer?'buyer':'seller';}
+  function tp80PublicView(got,party){const s=tp80Managed(got.tx,got.state)?got.state.tp80:null;return {active:!!got.tx.disputeActive,status:s?.status||got.c.status,requests:(s?.requests||[]).filter(r=>r.party===party).map(r=>({id:r.id,instruction:r.instruction,status:r.status,requestedAt:r.requestedAt,dueAt:r.dueAt,response:r.response?{note:r.response.note,at:r.response.at}:null})),decisionRecorded:!!s?.decision,revision:tp80Revision(got.tx,got.state)};}
+  app.get('/api/transactions/:id/tp80-case',requireAuth,tp80Guarded(async(req,res)=>{res.set('Cache-Control','private, no-store');const got=tp80Get(req.params.id),party=tp80Participant(req,got);res.json(tp80PublicView(got,party));}));
+  app.post('/api/transactions/:id/tp80-case',requireAuth,tp80Guarded(async(req,res)=>{res.set('Cache-Control','private, no-store');const got=tp80Get(req.params.id),party=tp80Participant(req,got);if(!tp80Enabled()||!tp80Open(got.tx)||!tp80Managed(got.tx,got.state))tp80Error(409,'Case is not accepting responses.');const body=req.body||{},note=tp80Clean(body.note,4000);if(note.length<3)tp80Error(400,'Enter your written response.');if(body.revision!==tp80Revision(got.tx,got.state))tp80Error(409,'Case changed. Reopen and review the current requests.');const next=tp80Clone(got.state),s=next.tp80,r=s.requests.find(r=>r.id===body.requestId&&r.party===party&&r.status==='open');if(!r)tp80Error(409,'No open evidence request for this party.');if(Date.parse(r.dueAt)<=Date.now())tp80Error(409,'Response window has elapsed. Contact the Issues Desk.');const at=nowIso();r.status='answered';r.response={note,at};s.status=s.requests.some(r=>r.status==='open')?'awaiting_evidence':'in_review';next.status=s.status;next.updatedAt=at;const entry={id:uuid(),timestamp:at,caseId:next.caseId,txId:got.tx.id,actionType:'tp80_participant_response',policyCode:'TP80',note:'Written response received from '+party,actorPhone:req.user.phone,actorRole:party,nextStatus:s.status};await tp80Lock(got,()=>tp80Commit(got.tx,got.state,{next,entry},req));return res.json(tp80PublicView(tp80Get(req.params.id),party));}));
 
 
 })();
@@ -11211,6 +11307,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       if(tp76IsService(tx)&&(/:buyer:action-needed:|:seller:new|:seller:completed|:rating:request:/.test(n.id)))continue;
       add(tx,'transaction',n.id,n.title,n.message,n.createdAt,n.severity);
     }
+    // Per-party notifications for written evidence requests. No private case notes in inbox payloads.
+    for(const t of transactions){const role=tp77RoleFor(user,t);if(!role||!t.disputeActive)continue;const c=globalThis.__tpIssueCaseStore?.get(`CASE-${t.id}`)?.tp80;if(!c||c.disputeId!==String(t.dispute?.id||t.dispute?.openedAt||''))continue;const party=role==='buyer'?'buyer':'seller';for(const r of c.requests||[])if(r.party===party&&r.status==='open'&&Date.parse(r.dueAt)>Date.now())add(t,'transaction',['tp80_evidence',r.id],'Written evidence requested','Open your transaction and select Respond to case.',r.requestedAt,'warn');if(c.decision)add(t,'transaction',['tp80_decision',c.decision.at],'Admin decision recorded','Resolution is pending. No payment movement is implied.',c.decision.at,'info');}
     for(const r of requests){if(r.serviceBookingId||r.archivedAt)continue;const role=tp77RoleFor(user,r);if(!role)continue;
       const buyer=role==='buyer',other=buyer?'seller':'buyer',title=r.itemSnapshot?.title||'Product request',last=r.negotiation?.lastAction,notes=Array.isArray(r.notesThread)?r.notesThread:[],note=notes.filter(x=>x.actor===other).slice(-1)[0];
       if(last&&last.actor===other)add(r,'request',['neg',last.action,last.at,last.round,last.amount],'Negotiation update',title,last.at||r.repliedAt);
@@ -12078,6 +12176,8 @@ try {
   app.post('/api/transactions/:id/case-action', requireAuth, requireCaseStaff, async (req,res) => {
     const tx = caseTx(req.params.id);
     if (!tx || !tx.dispute) return res.status(404).json({ error:'Case transaction not found' });
+    const managed=globalThis.__tpIssueCaseStore?.get(`CASE-${tx.id}`)?.tp80;
+    if(globalThis.__tp80CaseBusy?.has(String(tx.id))||(managed&&managed.disputeId===String(tx.dispute?.id||tx.dispute?.openedAt||'')))return res.status(409).json({error:'Use the v0.80 staff workspace for this managed case.'});
     const review = ensureCaseReview(tx);
     const body = req.body || {};
     const action = String(body.action || '').toLowerCase().trim();
