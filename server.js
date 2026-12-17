@@ -5315,7 +5315,7 @@ app.get("/api/public/seller-normalized/:phone", (req, res) => {
 });
 
 // -------- Admin: view audit log --------
-app.get("/api/admin/audit", requireAuth, (req, res) => {
+app.get(['/api/admin/audit','/api/tp79/staff/audit'], tp79DualAuth, (req, res) => {
   if (!isInternalStaffRole(req.user.role)) {
     return res.status(403).json({ error: "Internal staff only" });
   }
@@ -5455,7 +5455,7 @@ app.get("/api/admin/users/:phone", requireAuth, (req, res) => {
   });
 });
 
-app.get("/api/admin/summary", requireAuth, (req, res) => {
+app.get(['/api/admin/summary','/api/tp79/staff/overview'], tp79DualAuth, (req, res) => {
   if (req.user.role !== "admin") return res.status(403).json({ error: "Admin only" });
 
   // Keep this route self-contained. The Issues Desk helper is scoped inside a
@@ -6074,11 +6074,11 @@ app.use((err, req, res, next) => {
     if (!doc) return res.status(404).json({ error:'Doc not found' });
     res.json({ ok:true, doc });
   });
-  app.get('/api/admin/compliance/overview', requireAuth, (req,res)=> {
+  app.get(['/api/admin/compliance/overview','/api/tp79/staff/compliance'], tp79DualAuth, (req,res)=> {
     if (!isComplianceRole(req.user.role)) return res.status(403).json({ error:'Compliance only' });
     res.json(_complianceOverview());
   });
-  app.get('/api/admin/compliance/incidents', requireAuth, (req,res)=> {
+  app.get(['/api/admin/compliance/incidents','/api/tp79/staff/incidents'], tp79DualAuth, (req,res)=> {
     if (!isComplianceRole(req.user.role)) return res.status(403).json({ error:'Compliance only' });
     const limit = Math.max(1, Math.min(500, Number(req.query.limit)||100));
     res.json({ ok:true, incidents: complianceIncidents.slice(-limit).reverse() });
@@ -7405,7 +7405,7 @@ function requireIssuesDesk(req,res,next){
     res.json({ ok:true, policies: ISSUE_POLICIES });
   });
 
-  app.get('/api/issues/cases', requireAuth, requireIssuesDesk, (req,res)=>{
+  app.get(['/api/issues/cases','/api/tp79/staff/cases'], tp79DualAuth, requireIssuesDesk, (req,res)=>{
     const status = String(req.query.status || '').trim().toLowerCase();
     const priority = String(req.query.priority || '').trim().toLowerCase();
     const q = String(req.query.q || '').trim().toLowerCase();
@@ -7714,7 +7714,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   }
 
   // List pending admin approvals
-  app.get('/api/issues/approvals', requireAuth, requireAdmin, (req,res)=>{
+  app.get(['/api/issues/approvals','/api/tp79/staff/approvals'], tp79DualAuth, requireAdmin, (req,res)=>{
     const rows = issueCaseList().filter(r => !!r.pendingAdminApproval || String(r.status||'') === 'awaiting_admin_approval');
     res.json({ ok:true, total: rows.length, cases: rows.slice(0, 500) });
   });
@@ -12987,7 +12987,7 @@ async function checkFinancePartnerAction(action) {
     };
   }
 
-  app.get('/api/staff/communications', requireAuth, requireInternalStaff, (req,res) => {
+  app.get(['/api/staff/communications','/api/tp79/staff/messages'], tp79DualAuth, requireInternalStaff, (req,res) => {
     const relevant = staffMessages
       .filter(message => messageVisibleTo(message, req.user))
       .slice()
@@ -13502,7 +13502,7 @@ async function checkFinancePartnerAction(action) {
     iso,
   };
 
-  app.get('/api/staff/tasks', requireAuth, requireStaff, (req, res) => {
+  app.get(['/api/staff/tasks','/api/tp79/staff/tasks'], tp79DualAuth, requireStaff, (req, res) => {
     const tasks = derivedTasks(req.user);
     res.json({
       ok:true,
@@ -14163,7 +14163,7 @@ async function checkFinancePartnerAction(action) {
     return rows.slice(0, 100);
   }
 
-  app.get('/api/admin/operations-report', requireAuth, requireOperationsAdmin, (req, res) => {
+  app.get(['/api/admin/operations-report','/api/tp79/staff/operations'], tp79DualAuth, requireOperationsAdmin, (req, res) => {
     const period = periodFromQuery(req.query && req.query.days);
     const sla = currentSlaSnapshot();
     const cases = caseSnapshot(period.startMs);
@@ -16300,3 +16300,102 @@ app.patch('/api/tp72/services/:id/delivery',requireAuth,async(req,res)=>{
     return res.json({ok:true,item:tp72CatalogueItem(saved)});
   }catch(err){console.error('[tp72] listing correction failed',err.message);return res.status(503).json({error:'Could not save service delivery settings. Please retry.'});}
 });
+
+// TP79: dedicated, read-oriented staff workspace for the sandbox pilot.
+// Its tokens are deliberately separate from legacy sessions. No operational write routes.
+const tp79Sessions = new Map();
+const tp79TTL = 30 * 60 * 1000;
+const tp79Role = r => {const roles={admin:'admin',risk_agent:'risk',fraud_agent:'risk',finance_agent:'finance',accounts_agent:'accounts',accounts:'accounts',compliance_agent:'compliance',compliance_officer:'compliance'};return Object.hasOwn(roles,String(r||''))?roles[String(r)]:null;};
+const tp79Enabled = () => dbReady && dbEnabled() && ['demo','mtn_sandbox'].includes(PAYMENTS_MODE) && String(process.env.TP79_STAFF_WORKSPACE||'true').toLowerCase()!=='false';
+const tp79Allowed = Object.freeze({
+  overview:['admin'],operations:['admin'],cases:['admin','risk'],approvals:['admin'],audit:['admin'],
+  tasks:['admin','risk','finance','accounts','compliance'],messages:['admin','risk','finance','accounts','compliance'],
+  compliance:['admin','compliance'],incidents:['admin','compliance'],
+  accounts:['admin','compliance'],staff:['admin'],transactions:['admin'],
+  finance:['admin','finance'],reconciliation:['admin','accounts'],ledger:['admin','accounts'],serviceReview:['admin','risk','finance','accounts']
+});
+function tp79Text(v){return typeof v==='string'?v.slice(0,2000):typeof v==='number'||typeof v==='boolean'?v:null;}
+function tp79Pick(o,keys){return Object.fromEntries(keys.map(k=>[k,tp79Text(o?.[k])]));}
+function tp79Rows(xs,keys,limit=500){return (Array.isArray(xs)?xs:[]).slice(0,limit).map(x=>tp79Pick(x,keys));}
+function tp79UserForPhone(phone){const matches=users.filter(u=>tpAuthLocalPhone(u?.phone)===phone);return matches.length===1?matches[0]:null;}
+function tp79StaffView(u){return {id:u.id,role:u.role,department:tp79Role(u.role),name:String(u.profile?.displayName||u.profile?.fullName||u.name||'Staff').slice(0,120)};}
+function tp79Current(req,res,next){
+  res.set('Cache-Control','private, no-store, max-age=0');
+  if(!tp79Enabled())return res.status(503).json({error:'Staff workspace requires ready PostgreSQL and demo or MTN sandbox mode.'});
+  const token=/^Bearer (tp79_[a-f0-9]{64})$/.exec(String(req.headers.authorization||''))?.[1];
+  const s=token&&tp79Sessions.get(token);
+  if(!s||s.expiresAt<=Date.now()){if(token)tp79Sessions.delete(token);return res.status(401).json({error:'Staff session expired. Sign in again.'});}
+  const u=tp79UserForPhone(s.phone);
+  if(!u||u.disabled||!tp79Role(u.role)||u.role!==s.role||u.id!==s.id||u.pinHash!==s.pinHash||(u.role==='admin'&&DEMO_ADMIN_PHONE&&tpAuthLocalPhone(DEMO_ADMIN_PHONE)!==s.phone)){
+    tp79Sessions.delete(token);return res.status(403).json({error:'Staff access is no longer authorized.'});
+  }
+  req.user={id:u.id,phone:u.phone,role:u.role};req.tp79Token=token;req.tp79Staff=tp79StaffView(u);req.tp79ExpiresAt=s.expiresAt;
+  return next();
+}
+function tp79Gate(key){return (req,res,next)=>tp79Current(req,res,()=>{
+  if(req.method!=='GET'||!tp79Allowed[key]?.includes(req.tp79Staff.department))return res.status(403).json({error:'This department does not have access to this workspace.'});
+  next();
+});}
+// Reuse exactly the original Classic handlers and their role guards on selected safe GET aliases.
+// Legacy paths continue to use legacy authentication. Workspace bearer tokens never enter sessions.
+function tp79DualAuth(req,res,next){
+  const prefix='/api/tp79/staff/';
+  const path=String(req.path||'').replace(/\/+$/,'');
+  if(!path.toLowerCase().startsWith(prefix))return requireAuth(req,res,next);
+  const key=path.slice(prefix.length); 
+  return tp79Gate(key)(req,res,()=>{
+    const json=res.json.bind(res);
+    res.json=data=>json(tp79Project(key,data));
+    next();
+  });
+}
+function tp79Project(key,d){
+  if(!d||d.error)return d;
+  const pick=tp79Pick,rows=tp79Rows;
+  if(key==='overview')return {generatedAt:d.generatedAt,totals:pick(d.totals,['users','transactions','disputes','active','inTransit','completed'])};
+  if(key==='operations')return {generatedAt:d.generatedAt,period:d.period,headline:d.headline,attention:rows(d.attention,['id','type','title','detail','status','priority','roleLabel','assignedTo','dueAt','caseId','txId'],100),staff:rows(d.staff,['name','roleLabel','activeAssignments','overdue','dueSoon','escalated','actions','lastActivity']),transactions:d.transactions,cases:d.cases,finance:d.finance,accounts:d.accounts,compliance:d.compliance};
+  if(key==='cases'||key==='approvals')return {summary:d.summary,total:d.total,cases:rows(d.cases,['caseId','txId','complaintCategory','status','priority','assignedTo','slaDeadlineAt','createdAt','updatedAt','amount','currency','txStatus','paymentStatus','reasonCode','docsCount','outcomeCode','sourceType'])};
+  if(key==='audit')return {entries:rows(d.entries,['id','timestamp','userRole','userPhone','eventType'],300)};
+  if(key==='tasks')return {generatedAt:d.generatedAt,summary:d.summary,tasks:rows(d.tasks,['id','title','summary','status','priority','assignedTo','dueAt','deadlineAt','caseId','txId','sourceType','isRead','acknowledgedAt'])};
+  if(key==='messages')return {unreadCount:d.unreadCount,messages:rows(d.messages,['id','kind','senderName','senderRole','senderPhone','subject','body','createdAt','isRead'])};
+  if(key==='compliance')return {generatedAt:d.generatedAt,stage:d.stage,paymentsMode:d.paymentsMode,readinessScore:d.readinessScore,readinessBand:d.readinessBand,counts:d.counts,kycBreakdown:d.kycBreakdown,gaps:rows(d.gaps,['label','category','action','weight'])};
+  if(key==='incidents')return {incidents:rows(d.incidents,['id','title','category','severity','priority','status','createdAt','updatedAt','assignedTo'])};
+  return {error:'Unsupported projection.'};
+}
+const tp79LoginLimiter=createRateLimiter({windowMs:60000,max:12,keyFn:req=>`staff79:${req.ip}`,message:'Too many staff sign-in attempts. Try again shortly.'});
+app.get('/api/tp79/staff-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.79',workspace:'read_only',storage:dbEnabled()?'postgres':'unavailable',paymentMode:PAYMENTS_MODE,staffSessionsSeparate:true,operationalWrites:false});});
+app.post('/api/tp79/staff/login',tp79LoginLimiter,(req,res)=>{
+  res.set('Cache-Control','private, no-store, max-age=0');
+  if(!tp79Enabled())return res.status(503).json({error:'Staff workspace is not enabled in this environment.'});
+  const phone=tpAuthLocalPhone(req.body?.phone),pin=req.body?.pin;
+  if(!/^0\d{9}$/.test(phone||'')||typeof pin!=='string'||!pin||pin.length>128)return res.status(400).json({error:'Enter your registered staff phone number and PIN.'});
+  const lock=getLoginAttemptState(phone);if(lock?.lockedUntil>Date.now())return res.status(429).json({error:'Too many failed attempts. Try again later.'});
+  const u=tp79UserForPhone(phone);
+  const eligible=!!(u&&u.id&&!u.disabled&&tp79Role(u.role)&&!(u.role==='admin'&&DEMO_ADMIN_PHONE&&tpAuthLocalPhone(DEMO_ADMIN_PHONE)!==phone));
+  let valid=false;try{valid=eligible&&verifyPin(pin,u.pinHash);}catch(_){}
+  if(!valid){recordLoginFailure(phone);logAudit(req,'tp79_staff_login_failed',{reason:'invalid_credentials_or_staff_access'});return res.status(401).json({error:'Staff sign-in failed. Check your credentials or contact the administrator.'});}
+  clearLoginFailures(phone);
+  // Replace older preview sessions for this staff identity, without affecting the Classic login.
+  for(const [k,s] of tp79Sessions)if(s.phone===phone||s.expiresAt<=Date.now())tp79Sessions.delete(k);
+  const token='tp79_'+crypto.randomBytes(32).toString('hex'),expiresAt=Date.now()+tp79TTL;
+  tp79Sessions.set(token,{phone,id:u.id,role:u.role,pinHash:u.pinHash,expiresAt});
+  req.user={id:u.id,phone:u.phone,role:u.role};logAudit(req,'tp79_staff_login_success',{workspace:'read_only'});
+  res.json({ok:true,token,expiresAt:new Date(expiresAt).toISOString(),user:tp79StaffView(u)});
+});
+app.post('/api/tp79/staff/logout',tp79Current,(req,res)=>{tp79Sessions.delete(req.tp79Token);logAudit(req,'tp79_staff_logout',{});res.json({ok:true});});
+app.get('/api/tp79/staff/me',tp79Current,(req,res)=>res.json({ok:true,user:req.tp79Staff,expiresAt:new Date(req.tp79ExpiresAt).toISOString(),workspace:'read_only'}));
+setInterval(()=>{for(const [k,s] of tp79Sessions)if(s.expiresAt<=Date.now())tp79Sessions.delete(k);},60000).unref?.();
+function tp79NewRead(key,handler){app.get('/api/tp79/staff/'+key,tp79Gate(key),(req,res)=>{try{return res.json(handler(req));}catch(err){console.error('[tp79] staff read failed',key,err.message);return res.status(503).json({error:'Operational data unavailable. Try refreshing.'});}});}
+function tp79Masked(p){const s=String(p||'');return s.length>=4?'••••'+s.slice(-4):'—';}
+function tp79Newest(list){return [...list].sort((a,b)=>String(b.updatedAt||b.createdAt||b.timestamp||'').localeCompare(String(a.updatedAt||a.createdAt||a.timestamp||'')));}
+function tp79BookingMap(){const e=globalThis.__tp65ClassicEngine;if(!e?.isLoaded())return null;return new Map(e.bookings.map(b=>[String(b.id),b]));}
+function tp79TxRow(t,map){const b=map?.get(String(t.serviceBookingId||t.requestedServiceBookingId||''));return {id:t.id,itemCode:t.itemCode||null,title:t.itemSnapshot?.title||t.itemTitle||t.title||null,type:tp76IsService(t)?'service':'product',amount:Number.isFinite(Number(t.amount))?Number(t.amount):null,currency:t.currency||'ZMW',paymentStatus:t.paymentStatus||null,status:t.status||null,serviceStatus:b?.status||t.serviceFulfilmentStatus||null,bookingId:b?.id||t.serviceBookingId||null,streamId:b?.streamId||null,disputeActive:!!t.disputeActive,createdAt:t.createdAt||null,updatedAt:t.updatedAt||null,buyer:tp79Masked(t.fromPhone),counterparty:tp79Masked(t.toPhone)};}
+tp79NewRead('transactions',()=>{const map=tp79BookingMap();return {total:transactions.length,serviceEngineLoaded:!!map,rows:tp79Newest(transactions).slice(0,500).map(t=>tp79TxRow(t,map))};});
+tp79NewRead('accounts',()=>{const list=users.filter(tp75PublicAccount);return {total:list.length,rows:tp79Newest(list).slice(0,500).map(u=>{const a=tp75AccountView(u);return {id:u.id,name:String(u.profile?.displayName||u.profile?.fullName||'').slice(0,120),phone:tp79Masked(u.phone),primaryRole:u.role,identityStatus:a?.status||'review_required',masterAccountId:a?.accountId||null,activeRoles:(a?.roles||[]).filter(r=>r.status==='active').map(r=>r.role).join(', ')||null,kycStatus:u.kycStatus||'unsubmitted',kycLevel:u.kycLevel||'basic',disabled:!!u.disabled};})};});
+tp79NewRead('staff',()=>{const list=users.filter(u=>tp79Role(u.role));return {total:list.length,rows:list.slice(0,500).map(u=>({...tp79StaffView(u),phone:tp79Masked(u.phone),disabled:!!u.disabled,createdAt:u.createdAt||null}))};});
+// Use stored Classic financial instructions, not the legacy GET's instruction-creation side effect.
+tp79NewRead('finance',()=>({total:financialActions.length,rows:tp79Newest(financialActions).slice(0,500).map(a=>tp79Pick(a,['actionId','txId','caseId','type','status','priority','amount','currency','provider','assignedTo','createdAt','updatedAt'])),note:'Stored instructions only; no execution or new instructions generated by this view.'}));
+tp79NewRead('reconciliation',()=>{const map=tp79BookingMap();return {total:transactions.length,rows:tp79Newest(transactions).slice(0,500).map(t=>({...tp79TxRow(t,map),collectionReconciled:!!t.collectionReconciled,payoutReconciled:!!t.payoutReconciled,refundReconciled:!!t.refundReconciled,reconciliationStatus:t.reconciliationWork?.status||'not_recorded',adjustedSettlementReview:!!map?.get(String(t.serviceBookingId||''))?.overrun70?.settlementReviewRequired})),note:'Legacy matching flags only. Extension collections and split settlements require independent reconciliation; this is not a declaration of reconciled funds.'};});
+tp79NewRead('ledger',()=>({total:ledgerEntries.length,rows:tp79Rows([...ledgerEntries].reverse(),['id','txId','eventType','timestamp','amount','currency','reference','provider'],500)}));
+tp79NewRead('serviceReview',()=>{const map=tp79BookingMap();if(!map)throw Error('Service engine is not loaded');const terminal=new Set(['completed','case_resolved','cancelled','canceled','refunded','released']);const list=[...map.values()].filter(b=>b.overrun70&&!terminal.has(String(b.status))&&(['service_stale','service_resolution_review'].includes(String(b.status))||b.overrun70.settlementReviewRequired));return {total:list.length,rows:tp79Newest(list).slice(0,500).map(b=>{const o=b.overrun70,s=globalThis.__tp71ExtensionSummary(o);return {id:b.id,transactionId:b.transactionId||null,status:b.status,reason:o.reviewReason||null,originalPrice:o.originalPrice,sandboxCollected:s.sandboxCollected,sandboxCurrency:[...new Set(s.collections.map(c=>c.currency).filter(Boolean))].join(", ")||null,demoCollected:s.demoCollected,credit:s.credit,proposedProviderGross:s.proposedProviderGross,unverified:s.unverified,unappliedSandbox:s.unappliedSandbox,resolveBy:o.resolveBy||null,reviewDueAt:o.reviewDueAt||null,collectionCount:s.collections.length};})};});
+console.log('[TutoPay] v0.79 dedicated staff read workspace registered');
