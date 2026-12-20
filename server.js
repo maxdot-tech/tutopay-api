@@ -4568,7 +4568,7 @@ app.get("/api/transactions", requireAuth, async (req, res) => {
   // Explicit authoritative delivery projection. Never infer payment from a UI status.
   res.set('X-TutoPay-Service-Build','0.69');
   res.set('Cache-Control','private, no-store, max-age=0');
-  res.json(view.filter(t=>tp76Visible(req,t)).map(t=>{const result=t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:{...t};const party=tpRequestPhoneMatches(req.user.phone,t.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,t.toPhone)?'seller':null;const c=globalThis.__tpIssueCaseStore?.get(`CASE-${t.id}`)?.tp80;if(party&&c&&t.disputeActive&&c.disputeId===String(t.dispute?.id||t.dispute?.openedAt||'')){result.case80={status:c.status,counterRequired:!!c.claim&&!c.claim.response&&c.claim.party!==party&&Date.parse(c.claim.counterDueAt)>Date.now(),openRequests:c.requests.filter(r=>r.party===party&&r.status==='open'&&Date.parse(r.dueAt)>Date.now()).length};}return result;}));
+  res.json(view.filter(t=>tp76Visible(req,t)).map(t=>{const result=t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:{...t};const party=tpRequestPhoneMatches(req.user.phone,t.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,t.toPhone)?'seller':null;const c=globalThis.__tpIssueCaseStore?.get(`CASE-${t.id}`)?.tp80;if(party&&c&&t.disputeActive&&c.disputeId===String(t.dispute?.id||t.dispute?.openedAt||'')){result.case80={status:c.status,duringService:!!c.claim?.duringService,stoppedAt:c.claim?.stoppedAt||null,offerCount:c.claim?.offers?.length||0,counterRequired:!!c.claim&&!c.claim.response&&c.claim.party!==party&&Date.parse(c.claim.counterDueAt)>Date.now(),openRequests:c.requests.filter(r=>r.party===party&&r.status==='open'&&Date.parse(r.dueAt)>Date.now()).length};}return result;}));
 });
 
 // Advance or update a transaction state
@@ -7960,7 +7960,12 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(type.startsWith('partial_')&&share>=base)tp80Error(400,'A partial claim must be less than 100%; choose a full claim instead.');
     const logistics=type==='logistics'?tp83Logistics(body,base,share):null,at=nowIso(),deadline=new Date(Date.parse(at)+48*3600000).toISOString();
     const claim={id:uuid(),type,party,reason,details,gpsReviewRequired:!!(logistics&&party==='seller'&&booking.fulfilmentMethod==='provider_to_client'),gpsEvidence:logistics&&party==='seller'&&booking.fulfilmentMethod==='provider_to_client'?tp80Clone(tx.serviceJourney84||null):null,baseMinor:base,currency:String(tx.currency||'ZMW'),allocation,logistics,createdAt:at,counterDueAt:deadline,response:null,adjustmentsRequireSeparateReview:!!(booking.overrun70?.extensions?.length||booking.overrun70?.extraCharge||booking.overrun70?.discount||booking.overrun70?.settlementReviewRequired)};
-    const dispute={id:uuid(),type:'report_admin',structuredClaim:true,openedBy:party,reasonCode:type,reasonText:details,status:'pending_admin_review',openedAt:at,autoRefundAfter:null,previousTxStatus:tx.status};
+    if(body.duringService===true){
+      if(!type.startsWith('partial_')||!['in_progress','completion_overdue','service_stale'].includes(String(booking.status))||!booking.actualStartedAt||booking.providerDeliveredAt||booking.clientCompletedAt)tp80Error(409,'Incomplete-service settlement is available only after service starts and before completion.');
+      if(booking.overrun70?.pending||booking.overrun70?.settlementReviewRequired||booking.overrun70?.extraCharge||booking.overrun70?.discount)tp80Error(409,'Resolve the extension or adjusted payment with staff before agreeing a partial settlement.');
+      claim.duringService=true;claim.stoppedAt=at;claim.offers=[{party,allocation,reason,note:details,at}];claim.maxOffersPerParty=3;
+    }
+    const dispute={id:uuid(),type:'report_admin',structuredClaim:true,...(claim.duringService?{duringService:true,serviceStoppedAt:at}:{}),openedBy:party,reasonCode:type,reasonText:details,status:'pending_admin_review',openedAt:at,autoRefundAfter:null,previousTxStatus:tx.status};
     const nextTx={...tx,dispute,disputeActive:true,status:'disputed',riskHold:true,updatedAt:at};
     const priority=calcPriority(nextTx),caseId='CASE-'+tx.id,requests=[];
     if(logistics)requests.push({id:uuid(),party,kinds:['written',logistics.proof==='transport_receipt'?'document':'media'],instruction:'Provide supporting evidence for the travel claim: route/distance history, dated odometer or GPS records, or transport receipt matching the stated journey. Explain any discrepancy. A map estimate alone does not prove travel occurred.',status:'open',requestedAt:at,dueAt:deadline,response:null,logisticsProof:true});
@@ -8000,11 +8005,19 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(!c||c.response||c.party===party||s.recommendation||s.decision||Date.parse(c.counterDueAt)<=Date.now())tp80Error(409,'No active counterparty response window.');
     const choice=String(body.choice||''),note=tp80Clean(body.note,1000),reason=String(body.reason||'other');if(!['agree_terms','work_completed','work_incomplete','quality','cancellation','travel_distance','travel_rate','other'].includes(reason))tp80Error(400,'Choose a response reason.');if(!['agree','counter','disagree'].includes(choice)||note.length<5)tp80Error(400,'Choose a response and enter a reason (at least 5 characters).');
     const allocation=choice==='agree'?c.allocation:choice==='counter'?tp83Allocation(c.baseMinor,party,body.mode,body.value,true):null,at=nowIso();
-    c.response={party,choice,reason,note,allocation,at};s.status=tp83ReviewStatus(s);next.status=s.status;next.updatedAt=at;
-    return {next,entry:{id:uuid(),timestamp:at,caseId:next.caseId,txId:got.tx.id,actionType:'tp83_counter_response',policyCode:'TP83',note:'Counterparty response: '+choice,actorPhone:req.user.phone,actorRole:party,nextStatus:s.status},verifyPersisted:async()=>{if(Date.parse(c.counterDueAt)<=Date.now())tp80Error(409,'Response window elapsed before saving.');}};
+    const originalDue=c.counterDueAt;
+    if(c.duringService&&choice==='counter'){
+      if(!Array.isArray(c.offers)||c.offers.filter(o=>o.party===party).length>=3)tp80Error(409,'Your three offers are exhausted. Accept the last terms or refer to Risk.');
+      if(allocation.buyerMinor<=0||allocation.providerMinor<=0)tp80Error(400,'A partial settlement must leave a positive share for both parties.');
+      if(allocation.buyerMinor===c.allocation.buyerMinor)tp80Error(400,'Choose Agree if the split is unchanged.');
+      c.offers.push({party,allocation,reason,note,at});c.party=party;c.allocation=allocation;c.response=null;
+    }else c.response={party,choice,reason,note,allocation,at};
+    s.status=tp83ReviewStatus(s);next.status=s.status;next.updatedAt=at;
+    return {next,entry:{id:uuid(),timestamp:at,caseId:next.caseId,txId:got.tx.id,actionType:'tp83_counter_response',policyCode:'TP83',note:'Counterparty response: '+choice,actorPhone:req.user.phone,actorRole:party,nextStatus:s.status},verifyPersisted:async()=>{if(Date.parse(originalDue)<=Date.now())tp80Error(409,'Response window elapsed before saving.');}};
   }
   function tp83Recommendation(s,body){
     const c=s.claim,allocation=tp83Allocation(c.baseMinor,'buyer','amount',body.buyerAmount,true);let logisticsReview=null;
+    if(c.duringService&&c.response?.choice==='agree'&&allocation.buyerMinor!==c.allocation.buyerMinor)tp80Error(409,'Both parties accepted this split. Record that exact allocation or keep the payment on hold for separate investigation.');
     if(c.logistics){
       const km=tp83Units(body.verifiedDistance,'verified kilometres',true),costBasis=c.logistics.basis,reviewNote=tp80Clean(body.logisticsNote,1000);
       if(reviewNote.length<10||km>c.logistics.distanceHundredths)tp80Error(400,'Document the travel review; eligible distance cannot exceed the claimed distance.');
@@ -8030,21 +8043,26 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   // During-service records are immutable proposals with independent, explicit responses.
   function tp83AgreementActive(tx){
     const b=globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId));
-    return !!b&&!tx.disputeActive&&!tx.dispute&&String(tx.paymentStatus)==='paid'&&['pending','held','in_transit','delivered'].includes(String(tx.status))&&['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue'].includes(String(b.status))&&!!globalThis.__tp68DeliveryView?.(tx).verified&&!b.providerDeliveredAt;
+    return !!b&&!tx.disputeActive&&!tx.dispute&&String(tx.paymentStatus)==='paid'&&['pending','held','in_transit','delivered'].includes(String(tx.status))&&['booked','awaiting_client_start','awaiting_provider_start','in_progress','completion_overdue','service_stale'].includes(String(b.status))&&!!globalThis.__tp68DeliveryView?.(tx).verified&&!b.providerDeliveredAt;
   }
   function tp83AgreementRevision(tx){return crypto.createHash('sha256').update(JSON.stringify(tx.serviceAgreement83||[])).digest('hex');}
   function tp83AgreementView(tx,party){
-    const active=tp83AgreementActive(tx),rows=(tx.serviceAgreement83||[]).map(r=>({...r,effectiveStatus:r.response?r.response.choice:active&&Date.parse(r.dueAt)>Date.now()?'pending':'expired',canRespond:active&&!r.response&&r.party!==party&&Date.parse(r.dueAt)>Date.now()}));
-    return {active,party,baseMinor:Math.round(Number(tx.amount)*100),currency:tx.currency||'ZMW',rows,canPropose:active&&rows.length<12&&!rows.some(r=>r.effectiveStatus==='pending'),revision:tp83AgreementRevision(tx)};
+    const active=tp83AgreementActive(tx),rows=(tx.serviceAgreement83||[]).map(r=>{const legacy=['partial_settlement','milestone'].includes(r.type)&&!r.response;return {...r,effectiveStatus:r.response?r.response.choice:legacy?'legacy_record_only':active&&Date.parse(r.dueAt)>Date.now()?'pending':'expired',canRespond:!legacy&&active&&!r.response&&r.party!==party&&Date.parse(r.dueAt)>Date.now()};});
+    const b=globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId));
+    return {active,party,scope:String(b?.scope||''),canPartial:active&&!!b?.actualStartedAt&&!b?.clientCompletedAt&&['in_progress','completion_overdue','service_stale'].includes(String(b?.status))&&!b?.overrun70?.pending&&!b?.overrun70?.settlementReviewRequired,baseMinor:Math.round(Number(tx.amount)*100),currency:tx.currency||'ZMW',rows,canPropose:active&&rows.length<12&&!rows.some(r=>r.effectiveStatus==='pending'),revision:tp83AgreementRevision(tx)};
   }
   function tp83AgreementPlan(tx,party,body){
     if(!tp80Enabled()||!tp83AgreementActive(tx)||body.revision!==tp83AgreementRevision(tx))tp80Error(409,'The service or agreement record has changed. Reopen the agreement panel.');
     const view=tp83AgreementView(tx,party),rows=tp80Clone(tx.serviceAgreement83||[]),at=nowIso(),action=String(body.action||'');
     if(action==='propose'){
       if(!view.canPropose)tp80Error(409,'Respond to the existing proposal first, or the record limit has been reached.');
-      const type=String(body.type||''),note=tp80Clean(body.note,1000);if(!['milestone','scope','travel','partial_settlement'].includes(type)||note.length<10)tp80Error(400,'Choose an agreement type and describe the proposed terms (at least 10 characters).');
+      const type=String(body.type||''),note=tp80Clean(body.note,1000);if(!['scope','travel'].includes(type)||note.length<10)tp80Error(400,'Choose an agreement type and describe the proposed terms (at least 10 characters).');
       const record={id:uuid(),party,type,note,at,dueAt:new Date(Date.parse(at)+48*3600000).toISOString(),response:null,currency:view.currency,baseMinor:view.baseMinor};
-      if(type==='partial_settlement')record.allocation=tp83Allocation(view.baseMinor,'buyer',body.mode,body.value,true);
+      if(type==='scope'){
+        const included=tp80Clean(body.included,500),excluded=tp80Clean(body.excluded,500),measurement=tp80Clean(body.measurement,500);
+        if(included.length<5||measurement.length<5)tp80Error(400,'Describe included work and how completion will be verified; state any exclusions.');
+        record.scope={included,excluded,measurement};
+      }
       if(type==='travel'){
         const km=tp83Units(body.distance,'planned kilometres');if(km>1000000)tp80Error(400,'Maximum planned distance is 10,000 km.');
         const basis=String(body.basis||''),origin=tp80Clean(body.origin,100),destination=tp80Clean(body.destination,100);if(origin.length<3||destination.length<3||origin.toLowerCase()===destination.toLowerCase())tp80Error(400,'Enter the planned route areas.');
@@ -8054,7 +8072,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       }
       rows.push(record);
     }else if(action==='respond'){
-      const r=rows.find(x=>x.id===body.id);if(!r||r.party===party||r.response||Date.parse(r.dueAt)<=Date.now())tp80Error(409,'No pending proposal from the other party.');
+      const r=rows.find(x=>x.id===body.id);if(!r||['partial_settlement','milestone'].includes(r.type)||r.party===party||r.response||Date.parse(r.dueAt)<=Date.now())tp80Error(409,'No pending proposal from the other party.');
       const choice=String(body.choice||''),note=tp80Clean(body.note,1000);if(!['accepted','declined'].includes(choice)||note.length<5)tp80Error(400,'Choose accept or decline, and record your reason.');
       r.response={party,choice,note,at};
     }else tp80Error(400,'Unknown agreement action.');
@@ -8165,6 +8183,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(s.decision)return [];
     if(role==='admin')return s.recommendation&&s.status==='awaiting_admin_approval'&&!s.requests.some(r=>r.status==='open')&&!tp80Same(s.recommendation.byPhone,req.user.phone)?['approve','return']:[];
     if(role!=='risk')return [];
+    if(s.claim?.duringService&&tp83Pending(s)&&Date.parse(s.claim.counterDueAt)>Date.now())return [];
     if(!st.assignedTo)return ['claim'];if(!owned||s.status==='awaiting_admin_approval')return [];
     const actions=['release','note'];const pending=s.requests.some(r=>r.status==='open');
     if(['buyer','seller'].some(p=>!s.requests.some(r=>r.party===p&&r.status==='open')&&tp82Rounds(s,p)<2))actions.push('request');
@@ -8254,6 +8273,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   app.post('/api/transactions/:id/tp83-agreements',requireAuth,tp80Guarded(async(req,res)=>{const tx=transactions.find(t=>String(t.id)===String(req.params.id));if(!tx||!tx.serviceBookingId)tp80Error(404,'Service not found.');const party=tp80Participant(req,{tx});if(tp75SameAccount(tx.fromPhone,tx.toPhone))tp80Error(403,'Distinct accounts are required.');const out=await tp80Lock({tx},()=>tp83AgreementCommit(tx,party,req.body||{},req));return res.json(out);}));
   app.get('/api/transactions/:id/tp84-journey',requireAuth,tp80Guarded(async(req,res)=>{const tx=transactions.find(t=>String(t.id)===String(req.params.id));if(!tx||!tx.serviceBookingId)tp80Error(404,'Service not found.');const party=tp80Participant(req,{tx});res.set('Cache-Control','private, no-store');return res.json(tp84View(tx,party));}));
   app.post('/api/transactions/:id/tp84-journey',requireAuth,tp80Guarded(async(req,res)=>{const tx=transactions.find(t=>String(t.id)===String(req.params.id));if(!tx||!tx.serviceBookingId)tp80Error(404,'Service not found.');const party=tp80Participant(req,{tx});if(tp75SameAccount(tx.fromPhone,tx.toPhone))tp80Error(403,'Distinct accounts are required.');res.set('Cache-Control','private, no-store');return res.json(await tp80Lock({tx},()=>tp84Commit(tx,party,req.body||{},req)));}));
+  app.get('/api/tp86/service-health',(req,res)=>res.json({ok:tp80Enabled(),version:'0.86',partialOffersPerParty:3,earlyExtension:true,milestoneExecution:false,decisionExecution:false}));
   app.get('/api/tp84/staff-health',(req,res)=>res.json({ok:tp80Enabled(),version:'0.84',journeyCheckpoints:true,radiusMetres:TP84_RADIUS_M,maxAccuracyMetres:TP84_MAX_ACCURACY_M,decisionExecution:false}));
   app.get('/api/tp83/staff-health',(req,res)=>res.json({ok:tp80Enabled(),version:'0.83',structuredServiceClaims:true,duringServiceAgreements:true,decisionExecution:false}));
   app.get('/api/transactions/:id/tp80-case',requireAuth,tp80Guarded(async(req,res)=>{res.set('Cache-Control','private, no-store');const got=tp80Get(req.params.id),party=tp80Participant(req,got);await tp82VideoReady();res.json(tp80PublicView(got,party));}));
@@ -9010,17 +9030,17 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(o.resolveBy&&now>=Date.parse(o.resolveBy))throw Error('The resolution window has expired.');
     const hard=Date.parse(o.hardAt),estimate=Date.parse(o.initialEstimateAt);
     if(action==='extension_propose'){
-      if(now<(o.cycle===0?estimate:hard))throw Error('Extensions are available once the agreed duration expires.');
+      if(now<Date.parse(b.actualStartedAt||''))throw Error('The service has not begun.');
       if(o.pending)throw Error('Resolve the existing extension proposal first.');
       const kind=lower(body.kind),minutes=Number(body.minutes),reason=clean(body.reason,300);
       if(!['plus','minus','neutral'].includes(kind)||!Number.isInteger(minutes)||minutes<1||!reason)throw Error('Choose a whole number of minutes and explain the reason.');
-      if((kind==='plus'&&actor!=='buyer')||(kind==='minus'&&actor!=='provider'))throw Error('Only the client can request +; only the provider can request −.');
+      if(!['buyer','provider'].includes(actor)||(kind==='minus'&&actor!=='provider'))throw Error('Only the assigned parties may propose additional work; only the provider may offer a delay credit.');
       const accepted=o.extensions.filter(x=>x.status==='approved'),used=accepted.reduce((n,x)=>n+x.minutes,0);
       if(accepted.length>=2||used+minutes>o.originalDurationMs/60000)throw Error('Extension limit reached: two extensions, at most the original duration in total.');
       const from=Math.max(now,hard),to=from+minutes*60000;if(!ov70Capacity(b,from,to))throw Error('Extension conflicts with another booking or unavailable provider capacity. Choose less time.');
       const basis=o.originalPrice*minutes/(o.originalDurationMs/60000);
       const q={id:uuid(),kind,minutes,reason,actor,status:'proposed',charge:kind==='plus'?ov70Money(basis*.5):0,discount:kind==='minus'?ov70Money(basis*.2):0,proposedAt:iso(now),expiresAt:iso(Math.min(now+30*60000,o.resolveBy?Date.parse(o.resolveBy):Infinity))};
-      o.pending=q;ov70Notice(b,`proposal:${q.id}`,'Service extension proposed',`${kind==='plus'?'Client additional work':kind==='minus'?'Provider delay':'Neutral extension'} · ${minutes} minutes. The other party must review the terms.`,now);ov70Event(b,'service_extension_proposed',now,{proposalId:q.id,kind,actor,minutes});return;
+      o.pending=q;ov70Notice(b,`proposal:${q.id}`,'Service extension proposed',`${kind==='plus'?'Additional requested work':kind==='minus'?'Provider delay':'Neutral extension'} · ${minutes} minutes. The other party must review the terms.`,now);ov70Event(b,'service_extension_proposed',now,{proposalId:q.id,kind,actor,minutes});return;
     }
     const q=o.pending;if(!q||String(body.proposalId||'')!==String(q.id)||now>=Date.parse(q.expiresAt))throw Error('The extension proposal has expired or changed.');
     if(q.status!=='proposed')throw Error('This extension has been accepted; use the payment controls or request review.');
@@ -9031,10 +9051,10 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(action==='extension_decline'){q.status='declined';o.extensions.push(q);o.pending=null;ov70Notice(b,`declined:${q.id}`,'Extension declined','The original deadline still applies.',now);ov70Event(b,'service_extension_declined',now,{proposalId:q.id});return;}
     if(action!=='extension_accept')throw Error('Unknown extension action.');
     const from=Math.max(now,hard),to=from+q.minutes*60000;if(!ov70Capacity(b,from,to))throw Error('Availability has changed; this extension now conflicts with another booking.');
-    if(q.kind==='plus'&&q.charge>0&&!ov71DemoFor(tx)){
-      if(!ov71SandboxFor(tx))throw Error('Additional collection is available only with the configured MTN sandbox and persistent database.');
+    if(q.kind==='plus'&&q.charge>0){
+      if(!ov71SandboxFor(tx)&&!ov71DemoFor(tx))throw Error('Additional collection is available only with the configured MTN sandbox and persistent database.');
       q.status='awaiting_payment';q.acceptedBy=actor;q.acceptedAt=iso(now);q.expiresAt=iso(Math.min(now+30*60000,o.resolveBy?Date.parse(o.resolveBy):Infinity));
-      ov70Notice(b,`payment:${q.id}`,'Extension accepted · payment required','The client must confirm an additional MTN sandbox collection before the extension can begin.',now);ov70Event(b,'extension_awaiting_sandbox_payment',now,{proposalId:q.id,charge:q.charge});return;
+      ov70Notice(b,`payment:${q.id}`,'Extension accepted · payment required','The client must confirm the additional test collection before the extension can begin.',now);ov70Event(b,'extension_awaiting_sandbox_payment',now,{proposalId:q.id,charge:q.charge});return;
     }
     q.acceptedBy=actor;q.acceptedAt=iso(now);q.simulatedCollection=q.kind==='plus'&&q.charge>0&&ov71DemoFor(tx);
     ov71Activate(b,tx,q,now);
@@ -9044,6 +9064,12 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(o.pending!==q||!ov70Paid(b,tx)||!ov70Active.includes(lower(b.status))||now>=Date.parse(q.expiresAt)||o.resolveBy&&now>=Date.parse(o.resolveBy)||!ov70Capacity(b,from,to))throw Error('Service window changed; extension requires review.');
     if(q.kind==='plus'&&q.charge>0&&!q.simulatedCollection&&q.collection?.status!=='successful')throw Error('Additional payment has not been verified.');
     q.status='approved';q.startsAt=iso(from);q.endsAt=iso(to);
+    const priorEstimate=Date.parse(b.expectedCompletionAt||o.initialEstimateAt),early=Number.isFinite(priorEstimate)&&now<priorEstimate;
+    q.approvedBeforeEstimate=early;
+    // Add negotiated duration to the projected estimate only at confirmed activation.
+    // Keep the original estimate immutable for staff/audit; late extensions have no new grace.
+    if(early){b.expectedCompletionAt=iso(priorEstimate+q.minutes*60000);const started=Date.parse(b.actualStartedAt||'');if(Number.isFinite(started))b.completionEligibleAt=iso(started+Math.round((Date.parse(b.expectedCompletionAt)-started)*.70));}
+    else b.expectedCompletionAt=iso(to);
     // When already frozen, restart from now, preserving elapsed service only.
     if(now>=hard){o.elapsedBeforeMs=ov70Elapsed(o,hard);o.segmentStartAt=iso(now);}
     o.hardAt=iso(to);o.cycle++;o.staleAt=null;o.resolveBy=null;o.frozenElapsedMs=null;o.legacyMigrationAt=null;o.discount=ov70Money(o.discount+q.discount);o.extraCharge=ov70Money(o.extraCharge+q.charge);o.extensions.push(q);o.pending=null;b.status='in_progress';b.completionGraceEndsAt=o.hardAt;
@@ -9055,6 +9081,12 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   async function ov71Save(b,tx){b.updatedAt=nowIso();await persist('booking',b);syncTx(b);if(dbEnabled())await dbUpsertTransaction(tx);}
   async function ov71Pay(b,tx,body,actor){
     const o=b.overrun70,q=o?.pending,now=Date.now();
+    if(ov71DemoFor(tx)){
+      if(actor!=='buyer'||!q||q.id!==String(body.proposalId||'')||q.status!=='awaiting_payment'||q.kind!=='plus'||q.collection||!ov70Paid(b,tx)||now>=Date.parse(q.expiresAt))throw Error('No eligible demo extension payment.');
+      q.simulatedCollection=true;
+      try{ov71Activate(b,tx,q,now);}catch(err){delete q.simulatedCollection;throw err;}
+      await ov71Save(b,tx);return;
+    }
     if(actor!=='buyer'||!q||q.id!==String(body.proposalId||'')||q.status!=='awaiting_payment'||q.kind!=='plus'||q.collection||!ov71SandboxFor(tx)||!ov70Paid(b,tx)||!ov70Active.includes(lower(b.status))||now>=Date.parse(q.expiresAt)||o.resolveBy&&now>=Date.parse(o.resolveBy))throw Error('No eligible additional sandbox payment; check the existing payment instead.');
     const from=Math.max(now,Date.parse(o.hardAt));if(!ov70Capacity(b,from,from+q.minutes*60000))throw Error('The extension slot is no longer available. Do not pay.');
     if(ov71Busy.has(b.id))throw Error('Payment is already being processed.');
@@ -11806,8 +11838,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     }
     // Per-party notifications for written evidence requests. No private case notes in inbox payloads.
     for(const t of transactions){const role=tp77RoleFor(user,t),j=t.serviceJourney84;if(!role||!j)continue;if(role==='buyer'&&j.arrivalWithinRadius&&!j.clientResponse&&!t.disputeActive&&['pending','held','in_transit','delivered'].includes(String(t.status)))add(t,'transaction',['tp84_arrival',j.arrivalAt],'Provider arrival recorded','Open Journey check to confirm or dispute arrival.',j.arrivalAt,'info');if(role!=='buyer'&&j.clientResponse)add(t,'transaction',['tp84_arrival_response',j.clientResponse.at],'Client arrival response recorded','Open Journey check to review the record.',j.clientResponse.at,'info');}
-    for(const t of transactions){const role=tp77RoleFor(user,t);if(!role||!t.serviceAgreement83?.length)continue;const party=role==='buyer'?'buyer':'seller';for(const r of t.serviceAgreement83){if(!r.response&&r.party!==party&&Date.parse(r.dueAt)>Date.now()&&!t.disputeActive&&['pending','held','in_transit','delivered'].includes(String(t.status)))add(t,'transaction',['tp83_agreement',r.id],'During-service agreement proposed','Open During service to review and respond.',r.at,'info');if(r.response&&r.party===party)add(t,'transaction',['tp83_agreement_response',r.id],'Service agreement '+r.response.choice,'Open your service transaction to review the record.',r.response.at,'info');}}
-    for(const t of transactions){const role=tp77RoleFor(user,t);if(!role||!t.disputeActive)continue;const c=globalThis.__tpIssueCaseStore?.get(`CASE-${t.id}`)?.tp80;if(!c||c.disputeId!==String(t.dispute?.id||t.dispute?.openedAt||''))continue;const party=role==='buyer'?'buyer':'seller';if(c.claim&&!c.claim.response&&c.claim.party!==party&&Date.parse(c.claim.counterDueAt)>Date.now())add(t,'transaction',['tp83_claim',c.claim.id],'Service claim requires your response','Open the transaction to agree, counter or disagree with the proposed split.',c.claim.createdAt,'warn');if(c.claim?.response&&c.claim.party===party)add(t,'transaction',['tp83_response',c.claim.id],'Service claim response recorded','Open case review to see the response. No payment has been authorized.',c.claim.response.at,'info');for(const r of c.requests||[])if(r.party===party&&r.status==='open'&&Date.parse(r.dueAt)>Date.now())add(t,'transaction',['tp80_evidence',r.id],'Evidence requested','Open your transaction and select Respond to case.',r.requestedAt,'warn');if(c.decision)add(t,'transaction',['tp80_decision',c.decision.at],'Admin decision recorded','Resolution is pending. No payment movement is implied.',c.decision.at,'info');}
+    for(const t of transactions){const role=tp77RoleFor(user,t);if(!role||!t.serviceAgreement83?.length)continue;const party=role==='buyer'?'buyer':'seller';for(const r of t.serviceAgreement83){if(!['partial_settlement','milestone'].includes(r.type)&&!r.response&&r.party!==party&&Date.parse(r.dueAt)>Date.now()&&!t.disputeActive&&['pending','held','in_transit','delivered'].includes(String(t.status)))add(t,'transaction',['tp83_agreement',r.id],'During-service agreement proposed','Open During service to review and respond.',r.at,'info');if(r.response&&r.party===party)add(t,'transaction',['tp83_agreement_response',r.id],'Service agreement '+r.response.choice,'Open your service transaction to review the record.',r.response.at,'info');}}
+    for(const t of transactions){const role=tp77RoleFor(user,t);if(!role||!t.disputeActive)continue;const c=globalThis.__tpIssueCaseStore?.get(`CASE-${t.id}`)?.tp80;if(!c||c.disputeId!==String(t.dispute?.id||t.dispute?.openedAt||''))continue;const party=role==='buyer'?'buyer':'seller';if(c.claim&&!c.claim.response&&c.claim.party!==party&&Date.parse(c.claim.counterDueAt)>Date.now())add(t,'transaction',['tp83_claim',c.claim.id,c.claim.offers?.length||0],c.claim.duringService?'Incomplete service · offer received':'Service claim requires your response','Open the transaction to agree, counter or disagree with the proposed split.',c.claim.offers?.at(-1)?.at||c.claim.createdAt,'warn');if(c.claim?.response&&c.claim.party===party)add(t,'transaction',['tp83_response',c.claim.id],'Service claim response recorded','Open case review to see the response. No payment has been authorized.',c.claim.response.at,'info');for(const r of c.requests||[])if(r.party===party&&r.status==='open'&&Date.parse(r.dueAt)>Date.now())add(t,'transaction',['tp80_evidence',r.id],'Evidence requested','Open your transaction and select Respond to case.',r.requestedAt,'warn');if(c.decision)add(t,'transaction',['tp80_decision',c.decision.at],'Admin decision recorded','Resolution is pending. No payment movement is implied.',c.decision.at,'info');}
     for(const r of requests){if(r.serviceBookingId||r.archivedAt)continue;const role=tp77RoleFor(user,r);if(!role)continue;
       const buyer=role==='buyer',other=buyer?'seller':'buyer',title=r.itemSnapshot?.title||'Product request',last=r.negotiation?.lastAction,notes=Array.isArray(r.notesThread)?r.notesThread:[],note=notes.filter(x=>x.actor===other).slice(-1)[0];
       if(last&&last.actor===other)add(r,'request',['neg',last.action,last.at,last.round,last.amount],'Negotiation update',title,last.at||r.repliedAt);
@@ -11818,6 +11850,11 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     const buyerStages={awaiting_buyer:'Provider sent service terms',agreement_ready:'Protected payment required',payment_pending:'Service payment pending',booked:'Service booked',awaiting_client_start:'Service ready for your authorization',in_progress:'Provider started the service',provider_delivered:'Confirm service completion',awaiting_rating:'Rate your service',ready_for_release:'Confirm and release',declined:'Service request declined',timed_out:'Service request timed out',payment_window_expired:'Payment window expired',reschedule_required_payment:'Reschedule your service',reschedule_pending_client:'Review proposed reschedule',start_window_expired:'Service start window expired',service_resolution_review:'Service referred for review',service_stale:'Service needs resolution'};
     const providerStages={pending_provider:'New service request',pending:'New service request',reschedule_pending_provider:'Review reschedule request',start_window_expired:'Service start window expired',service_resolution_review:'Service referred for review',awaiting_provider_start:'Client authorized commencement',agreement_ready:'Buyer accepted your terms',payment_pending:'Buyer started payment',booked:'Service booked',awaiting_rating:'Client confirmed completion',ready_for_release:'Waiting for release',cancelled:'Client cancelled service request',service_stale:'Service needs resolution',completion_overdue:'Service overdue'};
     for(const b of bookings){const role=tp77RoleFor(user,b);if(!role)continue;const st=String(b.status||'').toLowerCase(),label=(role==='buyer'?buyerStages:providerStages)[st];const tx=transactions.find(t=>String(t.id)===String(b.transactionId||'')&&String(t.serviceBookingId)===String(b.id));
+      const q=b.overrun70?.pending,side=role==='buyer'?'buyer':'provider';
+      if(tx&&!tx.disputeActive&&q&&Date.parse(q.expiresAt)>Date.now()){
+        if(q.status==='proposed'&&q.actor!==side)add(tx,'transaction',['tp86_extension',q.id],'Service extension proposed','Review the added time and proposed charge or credit.',q.proposedAt);
+        if(q.status==='awaiting_payment'&&side==='buyer')add(tx,'transaction',['tp86_extension_payment',q.id],'Extension payment required','Open During service update to confirm the additional test payment.',q.acceptedAt);
+      }
       if(label){const target=tx&& !['pending','pending_provider','awaiting_buyer','agreement_ready','declined','cancelled','timed_out','payment_window_expired','reschedule_required_payment','reschedule_pending_client','reschedule_pending_provider'].includes(st)?tx:b;
         add(target,target===tx?'transaction':'booking',['booking',b.id,st,b.proposedStartAt||b.neededAt||'',st==='awaiting_buyer'?b.agreedPrice:null],label,b.itemTitle||'Service booking',b.updatedAt||b.createdAt, /stale|overdue|expired/.test(st)?'warn':'info');}
     }
