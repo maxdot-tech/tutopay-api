@@ -7876,12 +7876,15 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   function tp82ApprovalReason(tx,st,req){
     if(req.tp79Staff?.department!=='admin')return '';
     if(!tp80Enabled())return 'Case writes are disabled on the server.';
+    if(tp80Busy.has(String(tx.id)))return 'Another case action is in progress. Refresh this case shortly.';
     if(!tp80Open(tx))return tx.dispute?.status==='pending_seller_response'?'Awaiting the seller response. This legacy refund request cannot enter Admin approval until it is eligible for staff review.':'The transaction is not in an active staff-review dispute.';
     const s=tp80Managed(tx,st)?st.tp80:null;
     const rec=s?.recommendation||tp82LegacyRecommendation(tx,st);
     if(s?.decision)return 'An Admin decision is already recorded. Open Decision handoff for the next stage.';
     if((s?.requests||[]).some(r=>r.status==='open')||(tx.caseReview?.requests||[]).some(r=>r.status==='open'))return 'An evidence request is still open. Risk must complete or close the request before approval.';
     if(rec&&tp80Same(rec.byPhone,req.user.phone))return 'Maker-checker control: a different Admin must review this recommendation.';
+    if(s?.claim&&tp83Pending(s))return 'The counterparty response is outstanding; Risk must complete the counter window.';
+    if(rec&&(!rec.byPhone||!['refund','reject','settlement_review'].includes(rec.outcome)))return 'Recommendation provenance or outcome is incomplete. Risk must resubmit.';
     if(!rec)return 'No eligible Risk recommendation is recorded. Return to the assigned Risk Agent for review.';
     if(s&&s.status!=='awaiting_admin_approval')return 'The recommendation is not awaiting Admin approval.';
     return '';
@@ -7898,16 +7901,28 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     if(bytes.length>=4&&bytes.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3])))return {kind:'media',type:'video/webm',ext:'webm',video:true};
     return null;
   }
-  function tp82VideoPath(){if(process.env.TP82_FFPROBE_PATH)return process.env.TP82_FFPROBE_PATH;try{return require('ffprobe-static').path||'ffprobe';}catch(_){return 'ffprobe';}}
-  let tp82VideoPromise=null,tp82VideoAvailable=false;
-  function tp82ExecProbe(args){return new Promise((resolve,reject)=>require('child_process').execFile(tp82VideoPath(),args,{timeout:10000,maxBuffer:4*1024*1024,windowsHide:true},(err,stdout)=>err?reject(err):resolve(stdout)));}
-  function tp82VideoReady(){if(!tp82VideoPromise)tp82VideoPromise=tp82ExecProbe(['-version']).then(()=>tp82VideoAvailable=true,()=>tp82VideoAvailable=false);return tp82VideoPromise;}
+  // Prefer the configured or OS-maintained FFprobe; an absent executable is a
+  // deployment readiness problem, never a reason to trust client metadata.
+  function tp82ProbeCandidates(){
+    const candidates=[process.env.TP82_FFPROBE_PATH,'ffprobe'];try{candidates.push(require('ffprobe-static').path);}catch(_){}
+    return [...new Set(candidates.filter(x=>typeof x==='string'&&x.trim()).map(x=>x.trim()))];
+  }
+  let tp82VideoPromise=null,tp82VideoAvailable=false,tp82ProbePath=null,tp82ProbeCheckedAt=0;
+  function tp82ExecProbe(args,executable=tp82ProbePath,timeout=10000){return new Promise((resolve,reject)=>require('child_process').execFile(executable,args,{timeout,maxBuffer:4*1024*1024,windowsHide:true},(err,stdout)=>err?reject(err):resolve(stdout)));}
+  function tp82VideoReady(){
+    if(tp82VideoPromise)return tp82VideoPromise;
+    if(Date.now()-tp82ProbeCheckedAt<(tp82VideoAvailable?300000:20000))return Promise.resolve(tp82VideoAvailable);
+    tp82VideoPromise=(async()=>{for(const candidate of tp82ProbeCandidates()){try{const out=await tp82ExecProbe(['-version'],candidate,3000);if(!/^ffprobe version\s/i.test(String(out)))continue;tp82ProbePath=candidate;tp82VideoAvailable=true;return true;}catch(_){}}
+      tp82ProbePath=null;tp82VideoAvailable=false;return false;
+    })().finally(()=>{tp82ProbeCheckedAt=Date.now();tp82VideoPromise=null;});
+    return tp82VideoPromise;
+  }
   async function tp82VideoDuration(file){
-    if(!await tp82VideoReady())tp80Error(503,'Video verification is unavailable on this server. Upload images/documents or contact staff.');
+    if(!await tp82VideoReady())tp80Error(503,'Video verification is unavailable on this server. Staff must enable FFprobe before video upload; images and PDFs remain available.');
     let data;try{
       const raw=await tp82ExecProbe(['-v','error','-protocol_whitelist','file,pipe','-format_whitelist','mov,mp4,m4a,3gp,3g2,mj2,matroska,webm','-show_entries','format=duration:stream=codec_type,duration:packet=pts_time,dts_time,duration_time','-show_packets','-show_streams','-show_format','-of','json',file]);
       data=JSON.parse(raw);
-    }catch(_){tp80Error(400,'Video could not be verified. Use a standard MP4 or WebM clip.');}
+    }catch(err){if(['ENOENT','EACCES','ENOEXEC'].includes(err?.code)){tp82VideoAvailable=false;tp82ProbeCheckedAt=0;tp82ProbePath=null;tp80Error(503,'Video verifier stopped responding. Staff must check FFprobe and redeploy.');}tp80Error(400,'Video could not be verified. Use a standard MP4 or WebM clip.');}
     if(!data.streams?.some(x=>x.codec_type==='video'))tp80Error(400,'The clip has no video stream.');
     const duration=Number(data.format?.duration);if(!Number.isFinite(duration)||duration<=0||duration>15)tp80Error(400,'Videos must be 15 seconds or shorter.');
     for(const stream of data.streams||[]){const d=Number(stream.duration);if(Number.isFinite(d)&&d>15)tp80Error(400,'Videos must be 15 seconds or shorter.');}
@@ -8179,9 +8194,9 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   function tp80Options(tx,st,req){
     if(!tp80Enabled()||!tp80Open(tx)||tp80Busy.has(String(tx.id)))return [];
     const role=req.tp79Staff?.department,owned=tp80Same(st.assignedTo,req.user.phone),managed=tp80Managed(tx,st),s=st.tp80;
-    if(!managed){if(tp80LegacyPending(tx,st)){const rec=tp82LegacyRecommendation(tx,st);return role==='admin'&&rec&&!tp80Same(rec.byPhone,req.user.phone)?['approve','return']:[];}return role==='risk'&&(!st.assignedTo||owned)?['claim']:[];}
+    if(!managed){if(tp80LegacyPending(tx,st)){const rec=tp82LegacyRecommendation(tx,st);return role==='admin'&&rec&&!tp82ApprovalReason(tx,st,req)?['approve','return']:[];}return role==='risk'&&(!st.assignedTo||owned)?['claim']:[];}
     if(s.decision)return [];
-    if(role==='admin')return s.recommendation&&s.status==='awaiting_admin_approval'&&!s.requests.some(r=>r.status==='open')&&!tp80Same(s.recommendation.byPhone,req.user.phone)?['approve','return']:[];
+    if(role==='admin')return tp82ApprovalReason(tx,st,req)?[]:['approve','return'];
     if(role!=='risk')return [];
     if(s.claim?.duringService&&tp83Pending(s)&&Date.parse(s.claim.counterDueAt)>Date.now())return [];
     if(!st.assignedTo)return ['claim'];if(!owned||s.status==='awaiting_admin_approval')return [];
@@ -8260,6 +8275,25 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   const tp80Guarded=fn=>async(req,res)=>{try{await fn(req,res);}catch(e){if(!e.status)console.error('[tp80]',e.message);return res.status(e.status||503).json({error:e.status?e.message:'Case storage unavailable; no success confirmed. Refresh before retrying.'});}};
   function tp80Get(id){const got=getIssueCaseAndTx(id);if(got.err)tp80Error(404,'Case not found.');return got;}
   async function tp80Lock(got,fn){const id=String(got.tx.id);if(tp80Busy.has(id))tp80Error(409,'Another case action is in progress. Refresh shortly.');tp80Busy.add(id);try{return await fn();}finally{tp80Busy.delete(id);}}
+  function tp87CaseQueue(req,approvalsOnly=false){
+    const rows=[];
+    for(const c of issueCaseList()){
+      const got=getIssueCaseAndTx(c.caseId);if(got.err)continue;
+      const {tx,state:st}=got,managed=tp80Managed(tx,st),workflow=managed?st.tp80:null;
+      const awaiting=workflow?workflow.status==='awaiting_admin_approval'&&!workflow.decision:!!st.pendingAdminApproval||['awaiting_admin_approval','awaiting_admin_decision'].includes(String(st.status))||tx.caseReview?.status==='awaiting_admin_decision';
+      if(approvalsOnly&&!awaiting)continue;
+      const allowed=tp80Options(tx,st,req),approvalReady=allowed.includes('approve');
+      rows.push({...tp79Pick(c,['caseId','txId','complaintCategory','status','priority','assignedTo','slaDeadlineAt','createdAt','updatedAt','amount','currency','txStatus','paymentStatus','reasonCode','docsCount','outcomeCode','sourceType']),approvalReady,approvalBlocker:awaiting&&req.tp79Staff.department==='admin'&&!approvalReady?tp82ApprovalReason(tx,st,req)||'Approval unavailable. Refresh this case.':null,reviewState:awaiting&&req.tp79Staff.department==='admin'?(approvalReady?'Ready to review':'Blocked'):allowed.length?'Action available':'Review only',actionAvailable:allowed.length>0});
+    }
+    if(approvalsOnly)rows.sort((a,b)=>Number(b.approvalReady)-Number(a.approvalReady));
+    const summary={total:rows.length,overdue:rows.filter(r=>r.slaDeadlineAt&&Date.parse(r.slaDeadlineAt)<Date.now()&&!['resolved','closed','decision_recorded_pending_resolution','ready_for_execution_review'].includes(String(r.status))).length,ready:rows.filter(r=>r.approvalReady).length,blocked:rows.filter(r=>r.approvalBlocker).length};
+    return {ok:true,version:'0.87',total:rows.length,summary,cases:rows.slice(0,500)};
+  }
+  app.get('/api/tp87/staff/cases',tp80Staff,tp80Guarded(async(req,res)=>res.json(tp87CaseQueue(req))));
+  app.get('/api/tp87/staff/approvals',tp79Current,tp80Guarded(async(req,res)=>{if(req.tp79Staff.department!=='admin')tp80Error(403,'Admin only.');return res.json(tp87CaseQueue(req,true));}));
+  async function tp87Health(req,res){res.set('Cache-Control','no-store');return res.json({ok:tp79Enabled(),version:'0.87',caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),videoMaxSeconds:15,decisionExecution:false});}
+  app.get('/api/tp87/staff-health',tp87Health);
+  app.get('/api/tp87/staff/health',tp79Current,tp87Health);
   app.get('/api/tp80/staff-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.80',storage:dbEnabled()?'postgres':'unavailable',paymentMode:PAYMENTS_MODE,caseWrites:tp80Enabled(),decisionExecution:false});});
   app.get('/api/tp80/staff/case/:id',tp80Staff,tp80Guarded(async(req,res)=>{await tp82VideoReady();return res.json(tp80Detail(tp80Get(req.params.id),req));}));
   app.post('/api/tp80/staff/case/:id/action',tp80Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);const plan=tp80Plan(got.tx,got.state,req,req.body||{});await tp80Lock(got,()=>tp80Commit(got.tx,got.state,plan,req));return res.json(tp80Detail(tp80Get(req.params.id),req));}));
