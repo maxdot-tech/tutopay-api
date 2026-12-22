@@ -4262,10 +4262,13 @@ app.post("/api/transactions/:id/pay", requireAuth, payLimiter, idempotencyMiddle
       const phone = (req.body && req.body.phone) || (req.user && req.user.phone) || "";
       if (!phone) return res.status(400).json({ error: "phone is required" });
 
-      if(tx.serviceBookingId){tx.serviceCollectionInFlight=true;tx.serviceCollectionAttemptedAt=nowIso();tx.paymentRef=crypto.randomUUID();tx.paymentProvider='mtn_momo';tx.paymentStatus='pending';if(dbEnabled())await dbUpsertTransaction(tx);}
+      const collectionCurrency=String(process.env.MOMO_CURRENCY||'ZMW');
+      const collectionDetails=reference=>({provider:'mtn_momo',reference,externalId:String(tx.id),amountMinor:Math.round(Number(tx.amount)*100),currency:collectionCurrency,recordedAt:nowIso()});
+      if(tx.serviceBookingId){tx.serviceCollectionInFlight=true;tx.serviceCollectionAttemptedAt=nowIso();tx.paymentRef=crypto.randomUUID();tx.paymentProvider='mtn_momo';tx.paymentStatus='pending';tx.originalCollectionRequest89=collectionDetails(tx.paymentRef);if(dbEnabled())await dbUpsertTransaction(tx);}
       const { referenceId } = await momoRequestToPay({
         ...(tx.serviceBookingId?{referenceId:tx.paymentRef}:{}),
         amount: tx.amount,
+        currency: collectionCurrency,
         msisdn: phone,
         externalId: tx.id,
         payerMessage: "TutoPay transaction payment",
@@ -4282,6 +4285,7 @@ app.post("/api/transactions/:id/pay", requireAuth, payLimiter, idempotencyMiddle
       tx.paymentProvider = "mtn_momo";
       tx.paymentStatus = "pending";
       tx.paymentRef = referenceId;
+      tx.originalCollectionRequest89=collectionDetails(referenceId);
       if(tx.serviceBookingId)tx.serviceCollectionInFlight=false;
       markPartnerProcessing(tx, { provider: "mtn_momo", collectionStatus: "PENDING", paymentExecutionBy: "licensed_partner", lastCollectionReference: referenceId });
       recordLedger(req, tx, "deposit_initiated", { reference: referenceId, provider: "mtn_momo", notes: "MTN collection initiated" });
@@ -8487,9 +8491,30 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       return {bytes:png,pages:Math.min(pages,200),totalPages:pages};
     }finally{tp88PdfJobs--;if(dir)await fs.promises.rm(dir,{recursive:true,force:true}).catch(()=>{});}
   }
-  async function tp88Preview(got,requestId,docId,req,res){
+  let tp89VideoJobs=0;
+  async function tp89VideoPreview(bytes,doc){
+    if(tp89VideoJobs>=2)tp80Error(429,'Video preview service is busy. Retry shortly.');
+    if(!Number.isFinite(Number(doc.duration))||Number(doc.duration)<=0||Number(doc.duration)>15)tp80Error(400,'Original clip duration is not verified.');
+    tp89VideoJobs++;let dir;
+    try{
+      dir=await fs.promises.mkdtemp(path.join(require('os').tmpdir(),'tp89-video-'));
+      const input=path.join(dir,doc.type==='video/webm'?'clip.webm':'clip.mp4'),output=path.join(dir,'preview.mp4');
+      await fs.promises.writeFile(input,bytes,{mode:0o600});
+      const args=['-nostdin','-hide_banner','-loglevel','error','-max_alloc','134217728','-threads','2','-protocol_whitelist','file,pipe','-format_whitelist','mov,mp4,m4a,3gp,3g2,mj2,matroska,webm','-i',input,'-map','0:v:0','-map','0:a:0?','-map_metadata','-1','-map_chapters','-1','-vf',"scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",'-c:v','libx264','-preset','veryfast','-crf','25','-maxrate','3000k','-bufsize','3000k','-pix_fmt','yuv420p','-c:a','aac','-b:a','96k','-ac','2','-threads','2','-movflags','+faststart',output];
+      try{await new Promise((resolve,reject)=>require('child_process').execFile('ffmpeg',args,{timeout:25000,maxBuffer:1024*1024,windowsHide:true},(e)=>e?reject(e):resolve()));}
+      catch(e){tp80Error(503,e.code==='ENOENT'?'Compatible video preview requires ffmpeg on Railway.':'Unable to generate a compatible video preview. Try the original clip option.');}
+      const stats=await fs.promises.stat(output);if(stats.size<12||stats.size>10*1024*1024)tp80Error(503,'Compatible clip exceeds preview limits. Try original clip.');
+      const converted=await fs.promises.readFile(output);
+      if(tp82AttachmentKind(converted)?.type!=='video/mp4')tp80Error(503,'Invalid compatible video output.');
+      let probe;try{probe=JSON.parse(await tp82ExecProbe(['-v','error','-show_entries','format=duration:stream=codec_name,codec_type','-of','json',output],'ffprobe'));}catch(_){tp80Error(503,'Compatible clip could not be verified.');}
+      const duration=Number(probe.format?.duration);
+      if(!probe.streams?.some(x=>x.codec_type==='video'&&x.codec_name==='h264')||!Number.isFinite(duration)||Math.abs(duration-Number(doc.duration))>0.4||duration>15.4)tp80Error(503,'Compatible preview duration or encoding could not be verified. Try original clip.');
+      return converted;
+    }finally{tp89VideoJobs--;if(dir)await fs.promises.rm(dir,{recursive:true,force:true}).catch(()=>{});}
+  }
+  async function tp88Preview(got,requestId,docId,req,res,compatible=false){
     if(tp88EvidenceAccess(got,req)==='restricted')tp80Error(403,'Evidence is restricted to Admin or the assigned Risk reviewer during investigation.');
-    const client=await _pgPool.connect();let bytes,doc,pdfPage;
+    const client=await _pgPool.connect();let bytes,doc,pdfPage,derivedVideo;
     try{await client.query('BEGIN');await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',[String(got.c.caseId)]);
       const c=await client.query('SELECT data FROM tutopay_issue_cases WHERE case_id=$1 FOR UPDATE',[got.c.caseId]),t=await client.query('SELECT data FROM tutopay_transactions WHERE id=$1 FOR UPDATE',[String(got.tx.id)]);
       const st=c.rows[0]?.data,tx=t.rows[0]?.data;if(!st||!tx||!tp80Managed(tx,st)||tp88EvidenceAccess({tx,state:st},req)==='restricted')tp80Error(403,'Evidence access is no longer authorized.');
@@ -8497,14 +8522,16 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
       const q=await client.query('SELECT data FROM tutopay_tp82_evidence WHERE id=$1 AND case_id=$2 AND dispute_id=$3 AND request_id=$4 AND party=$5',[docId,got.c.caseId,w.disputeId,requestId,r.party]);bytes=q.rows[0]?.data;
       if(!Buffer.isBuffer(bytes)||bytes.length!==doc.size||crypto.createHash('sha256').update(bytes).digest('hex')!==doc.sha256||tp82AttachmentKind(bytes)?.type!==doc.type)tp80Error(404,'Stored evidence failed integrity verification.');
       if(doc.type==='application/pdf')pdfPage=await tp88PdfPage(bytes,Number(req.query?.page||1));
-      const entry={id:uuid(),timestamp:nowIso(),ip:req.ip,userPhone:req.user.phone,userRole:req.user.role,eventType:'tp88_evidence_preview',details:{caseId:got.c.caseId,requestId,docId,page:pdfPage?Number(req.query?.page||1):null,access:tp88EvidenceAccess({tx,state:st},req)}};
+      if(compatible&&doc.type.startsWith('video/')&&req.query?.original!=='1')derivedVideo=await tp89VideoPreview(bytes,doc);
+      const entry={id:uuid(),timestamp:nowIso(),ip:req.ip,userPhone:req.user.phone,userRole:req.user.role,eventType:'tp88_evidence_preview',details:{caseId:got.c.caseId,requestId,docId,page:pdfPage?Number(req.query?.page||1):null,previewFormat:derivedVideo?'compatible_mp4':compatible?'private_json':'original',access:tp88EvidenceAccess({tx,state:st},req)}};
       await client.query('INSERT INTO tutopay_audit(id,ts,data) VALUES($1,$2,$3::jsonb)',[entry.id,entry.timestamp,JSON.stringify(entry)]);await client.query('COMMIT');auditLog.push(entry);if(auditLog.length>1000)auditLog.shift();
     }catch(e){await client.query('ROLLBACK').catch(()=>{});throw e;}finally{client.release();}
-    res.set('Cache-Control','private, no-store, max-age=0');res.set('X-Content-Type-Options','nosniff');res.set('Content-Security-Policy',"default-src 'none'; sandbox");if(pdfPage)return res.json({kind:'pdf_page',page:Number(req.query?.page||1),pages:pdfPage.pages,totalPages:pdfPage.totalPages,png:pdfPage.bytes.toString('base64')});res.set('Content-Type','application/octet-stream');res.set('Content-Disposition','inline');return res.send(bytes);
+    res.set('Cache-Control','private, no-store, max-age=0');res.set('X-Content-Type-Options','nosniff');res.set('Content-Security-Policy',"default-src 'none'; sandbox");if(compatible){const preview=pdfPage?pdfPage.bytes:derivedVideo||bytes,mime=pdfPage?'image/png':derivedVideo?'video/mp4':doc.type;return res.json({kind:pdfPage?'pdf_page':mime.startsWith('video/')?'video':'image',mime,size:preview.length,data:preview.toString('base64'),derived:!!derivedVideo,...(pdfPage?{page:Number(req.query?.page||1),pages:pdfPage.pages,totalPages:pdfPage.totalPages}:{})});}if(pdfPage)return res.json({kind:'pdf_page',page:Number(req.query?.page||1),pages:pdfPage.pages,totalPages:pdfPage.totalPages,png:pdfPage.bytes.toString('base64')});res.set('Content-Type','application/octet-stream');res.set('Content-Disposition','inline');return res.send(bytes);
   }
   app.get('/api/tp88/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res)));
-  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.88.2',streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
-  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.88.2',streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp89/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res,true)));
+  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.89',collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.89',collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
   app.get('/api/tp82/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.82',caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),privateEvidence:dbEnabled(),videos:await tp82VideoReady(),decisionExecution:false,maxFilesPerParty:TP82_MAX_FILES,maxFileBytes:TP82_FILE_BYTES,maxResponseBytes:TP82_TOTAL_BYTES});});
 
 
@@ -8602,12 +8629,110 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     };
     return {next,entry,verifyPersisted};
   }
+
+  // TP89: independent status lookup and durable original collection match.
+  // Sandbox only. No payment initiation, payout, refund, financial instruction or case closure.
+  const tp89Sandbox=()=>PAYMENTS_MODE==='mtn_sandbox'&&/^https:\/\/sandbox\.momodeveloper\.mtn\.com\/?$/i.test(String(process.env.MOMO_BASE_URL||''));
+  function tp89Minor(v){const value=String(v??'');if(!/^(?:0|[1-9]\d{0,12})(?:\.\d{1,2})?$/.test(value))return null;const n=Math.round(Number(value)*100);return Number.isSafeInteger(n)&&n>0?n:null;}
+  function tp89Expected(tx){
+    const ref=String(tx.paymentRef||''),amountMinor=tp89Minor(tx.amount),externalId=String(tx.id||''),request=tx.originalCollectionRequest89,configured=String(process.env.MOMO_CURRENCY||'ZMW');
+    if(!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(ref)||!amountMinor||!externalId)return null;
+    if(request&&(request.provider!=='mtn_momo'||request.reference!==ref||request.externalId!==externalId||request.amountMinor!==amountMinor||!/[A-Z]{3}/.test(String(request.currency||''))))return null;
+    const currency=request?String(request.currency):configured;if(!/^[A-Z]{3}$/.test(currency))return null;
+    return {reference:ref,externalId,amountMinor,currency,currencySource:request?'original_request':'legacy_configuration'};
+  }
+  function tp89DraftMatches(got){
+    const h=tp81Draft(got),f=tp81Facts(got.tx),d=tp81Decision(got);
+    if(!h||!d||h.factsHash!==tp81Hash(f))return false;
+    const allocation=tp88Split(got);
+    return h.kind==='service_split_proposal'?!!allocation&&['baseMinor','currency','buyerMinor','providerMinor'].every(k=>h.allocation?.[k]===allocation[k]):h.kind==='full_refund_proposal'&&!f.service&&d.outcome==='refund';
+  }
+  function tp89CollectionEligibility(got,req,ignoreBusy=false){
+    const {tx,state:st}=got,h=tp81Draft(got),d=tp81Decision(got),phone=req.user.phone;
+    if(req.tp79Staff?.department!=='accounts')return 'Only the assigned Accounts reviewer can verify the collection.';
+    if(!tp81Enabled()||tp881Blocked(tx,st)||!tp80Open(tx)||(!ignoreBusy&&tp80Busy.has(String(tx.id))))return 'Case review is not available. Refresh and retry.';
+    if(!h||!d||h.status!=='accounts_review'||!h.accounts?.byPhone||!tp81Same(h.accounts.byPhone,phone)||!h.finance?.validatedAt||[d.byPhone,st.tp80?.recommendation?.byPhone,h.finance.byPhone].some(p=>tp81Same(p,phone)))return 'Claim the Accounts review using an independent Accounts account first.';
+    if(tx.collectionReconciled===true)return 'The original collection is already matched.';
+    if(!tp89Sandbox()||tx.paymentProvider!=='mtn_momo')return 'Automatic verification is limited to the configured MTN MoMo sandbox. Demo or other-provider records require a separate supported matching workflow.';
+    if(!tp89Expected(tx))return 'The original collection reference, amount or currency details are incomplete or inconsistent.';
+    if(!tp89DraftMatches(got)||!tp81Checks(tx,financialActions,st).every(c=>c.ok))return 'Other financial checks failed. Resolve them before matching the original collection.';
+    if(tx.reconciliationWork?.assignedTo&&!tp81Same(tx.reconciliationWork.assignedTo,phone))return 'The original reconciliation record belongs to a different Accounts officer. Ask them to release it.';
+    if((tx.reconciliationWork?.matches||[]).some(m=>m.target==='collection'&&m.status==='matched'))return 'There is a conflicting prior collection match. Ask Admin to investigate.';
+    return null;
+  }
+  function tp89PartnerComparison(raw,expected){
+    if(!raw||typeof raw!=='object')raw={};
+    const observed={externalId:typeof raw.externalId==='string'?raw.externalId.slice(0,200):'',amountMinor:tp89Minor(raw.amount),currency:typeof raw.currency==='string'?raw.currency.slice(0,10):'',status:typeof raw.status==='string'?raw.status.toUpperCase().slice(0,40):'',financialTransactionId:typeof raw.financialTransactionId==='string'?raw.financialTransactionId.trim().slice(0,200):''};
+    const checks=[
+      {label:'Payment provider confirms SUCCESSFUL',ok:observed.status==='SUCCESSFUL'},
+      {label:'Partner transaction ID matches TutoPay transaction',ok:observed.externalId===expected.externalId},
+      {label:'Original collection amount matches',ok:observed.amountMinor===expected.amountMinor},
+      {label:'Original sandbox currency matches',ok:observed.currency===expected.currency},
+      {label:'Partner financial transaction reference is present',ok:!!observed.financialTransactionId}
+    ];
+    return {expected,observed,checks,matched:checks.every(c=>c.ok)};
+  }
+  async function tp89CheckOriginal(got,req,body){
+    const blocker=tp89CollectionEligibility(got,req);if(blocker)tp80Error(409,blocker);
+    if(body.revision!==tp81Revision(got))tp80Error(409,'Case changed. Refresh first.');
+    const expected=tp89Expected(got.tx);
+    return tp80Lock(got,async()=>{
+      let raw;try{raw=await momoGetRequestToPayStatus(expected.reference);}catch(e){tp80Error(502,'MTN sandbox could not return the original collection. '+(e.status===404?'The reference may no longer be available in the sandbox.':'Check partner connectivity and the original sandbox account.')+' No match was recorded.');}
+      const result=tp89PartnerComparison(raw,expected);
+      return {...result,checkedAt:nowIso(),source:'MTN MoMo sandbox status lookup',comparisonId:tp81Hash(result),revision:body.revision};
+    });
+  }
+  async function tp89RecordOriginal(got,req,body){
+    const blocker=tp89CollectionEligibility(got,req);if(blocker)tp80Error(409,blocker);
+    if(body.revision!==tp81Revision(got))tp80Error(409,'Case changed. Refresh and check the collection again.');
+    const expected=tp89Expected(got.tx),note=tp80Clean(body.note);
+    if(body.reviewed!==true||note.length<8)tp80Error(400,'Review the comparison and enter a note of at least 8 characters.');
+    if(expected.currencySource==='legacy_configuration'&&body.legacyCurrencyConfirmed!==true)tp80Error(400,'Confirm the original sandbox used the displayed currency before recording this older collection.');
+    return tp80Lock(got,async()=>{
+      let raw;try{raw=await momoGetRequestToPayStatus(expected.reference);}catch(_){tp80Error(502,'The original collection could not be rechecked with MTN. No match recorded.');}
+      const result=tp89PartnerComparison(raw,expected);
+      if(!result.matched||body.comparisonId!==tp81Hash(result))tp80Error(409,'Provider details are unmatched or changed. Check again. No match was recorded.');
+      const {tx,state:st}=got,at=nowIso(),id='REC-MATCH-'+uuid(),phone=req.user.phone,next=tp80Clone(st);
+      const match={id,source:'mtn_sandbox_status_api',target:'collection',status:'matched',expectedAmount:expected.amountMinor/100,observedAmount:result.observed.amountMinor/100,variance:0,partnerReference:expected.reference,financialTransactionId:result.observed.financialTransactionId,externalId:expected.externalId,railCurrency:expected.currency,commercialCurrency:tp81Facts(tx).currency,commercialAmount:tp81Facts(tx).amount,expectedCurrencySource:expected.currencySource,legacyCurrencyConfirmed:expected.currencySource==='legacy_configuration',statementSource:'mtn_momo',statementDate:at.slice(0,10),note,matchedAt:at,matchedBy:phone,matchedByRole:req.user.role};
+      next.tp80.handoff.originalCollectionMatch=match;next.updatedAt=at;
+      const entry={id:uuid(),timestamp:at,caseId:st.caseId,txId:tx.id,actionType:'tp89_collection_match',policyCode:'TP89',note,actorPhone:phone,actorRole:req.user.role,nextStatus:next.status};
+      // Keep public status unchanged; the audit records a financial verification only.
+      let committedTx;
+      const verifyPersisted=async(persisted,client,saved)=>{
+        const savedGot={tx:persisted,state:saved,c:got.c};
+        if(!saved||tp89CollectionEligibility(savedGot,req,true)||tp81Hash(tp89Expected(persisted))!==tp81Hash(expected)||tp81Hash(tp81Facts(persisted))!==tp81Hash(tp81Facts(tx)))tp80Error(409,'Stored collection or case assignment changed. Refresh and check again.');
+        const q=await client.query('SELECT data FROM tutopay_financial_actions WHERE tx_id=$1 FOR UPDATE',[String(tx.id)]);
+        if(!tp81Checks(persisted,q.rows.map(row=>row.data),saved).every(c=>c.ok))tp80Error(409,'Stored financial checks failed. No match recorded.');
+        // Prevent reuse of an original payment reference across separate transactions.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',['TP89-collection-'+expected.reference]);
+        const duplicate=await client.query("SELECT id FROM tutopay_transactions WHERE id<>$1 AND data->>'paymentRef'=$2 LIMIT 1",[String(tx.id),expected.reference]);
+        if(duplicate.rows.length)tp80Error(409,'This collection reference is linked to another transaction. Escalate to Admin.');
+        committedTx=tp80Clone(persisted);ensureTxReconDefaults(committedTx);
+        const work=committedTx.reconciliationWork;
+        if(!work.assignedTo){work.assignedTo=phone;work.assignedAt=at;}
+        work.matches.push(match);committedTx.collectionReconciled=true;committedTx.reconUpdatedAt=at;
+        committedTx.reconNotes.push({at,by:phone,target:'collection',status:'reconciled',note,partnerReference:expected.reference,statementSource:'mtn_momo',statementDate:at.slice(0,10),observedAmount:match.observedAmount,railCurrency:expected.currency});
+        refreshReconciliationWorkState(committedTx,phone);
+        reconciliationWorkEvent(committedTx,req,'match_recorded','Original MTN sandbox collection independently verified.',{target:'collection',partnerReference:expected.reference,observedAmount:match.observedAmount,railCurrency:expected.currency,matchId:id});
+        await client.query('UPDATE tutopay_transactions SET data=$2::jsonb, updated_at=NOW() WHERE id=$1',[String(tx.id),JSON.stringify(committedTx)]);
+      };
+      // The match, original transaction record, case action and audit commit together.
+      await tp80Commit(tx,st,{next,entry,verifyPersisted},req);
+      Object.assign(tx,{collectionReconciled:committedTx.collectionReconciled,reconciliationWork:committedTx.reconciliationWork,reconNotes:committedTx.reconNotes,reconUpdatedAt:committedTx.reconUpdatedAt});
+      return match;
+    });
+  }
+  function tp89CollectionView(got,req){
+    const expected=tp89Expected(got.tx),match=tp81Draft(got)?.originalCollectionMatch;
+    const blocker=tp89CollectionEligibility(got,req);
+    return {available:!blocker,reason:blocker,expected:expected||null,recorded:match?{id:match.id,reference:match.partnerReference,financialTransactionId:match.financialTransactionId,observedAmount:match.observedAmount,railCurrency:match.railCurrency,matchedAt:match.matchedAt,source:match.source}:null};
+  }
   function tp81View(got,req){
     const h=tp81Draft(got),d=tp81Decision(got),tx=got.tx,st=got.state,f=tp81Facts(tx),checks=tp81Checks(tx,financialActions,st);
     return {caseId:got.c.caseId,txId:tx.id,status:st.tp80?.status||got.c.status,decision:d?{outcome:d.outcome,at:d.at,note:d.note,approvedBy:tp79Masked(d.byPhone),allocation:tp88Split(got)}:null,
       transaction:{amount:f.amount,currency:f.currency,currencySource:f.currencySource,provider:f.paymentProvider,collectionReference:f.paymentRef,paymentStatus:f.paymentStatus,collectionMatched:tx.collectionReconciled===true,buyer:tp79Masked(f.buyer),seller:tp79Masked(f.seller),service:f.service,disputeActive:!!tx.disputeActive},
       draft:h?{id:h.id,kind:h.kind,status:h.status,commercialAmount:h.commercialAmount,currency:h.currency,allocation:h.allocation||null,beneficiary:h.beneficiary,createdAt:h.createdAt,prepareNote:h.prepareNote,finance:h.finance?{assignedTo:tp79Masked(h.finance.byPhone),assignedAt:h.finance.assignedAt,validatedAt:h.finance.validatedAt,validationNote:h.finance.validationNote}:null,accounts:h.accounts?{assignedTo:tp79Masked(h.accounts.byPhone),assignedAt:h.accounts.assignedAt,reviewedAt:h.accounts.reviewedAt,reviewNote:h.accounts.reviewNote,existingCollectionMatch:h.accounts.existingCollectionMatch}:null,exception:h.exception?{department:h.exception.department,note:h.exception.note,at:h.exception.at}:null,executionEnabled:false}:null,
-      checks:checks.concat([{label:'Existing original collection independently matched (required for Accounts sign-off)',ok:tx.collectionReconciled===true}],h?[{label:'Original draft amount, parties and collection reference unchanged',ok:tp81Hash(f)===h.factsHash}]:[]),supported:tp88Supported(got),writeEnabled:tp81Enabled(),allowed:tp81Options(got,req),revision:tp81Revision(got)};
+      collectionVerification:tp89CollectionView(got,req),checks:checks.concat([{label:'Existing original collection independently matched (required for Accounts sign-off)',ok:tx.collectionReconciled===true}],h?[{label:'Original draft amount, parties and collection reference unchanged',ok:tp81Hash(f)===h.factsHash}]:[]),supported:tp88Supported(got),writeEnabled:tp81Enabled(),allowed:tp81Options(got,req),revision:tp81Revision(got)};
   }
   function tp81Staff(req,res,next){return tp79Current(req,res,()=>tp81Departments.includes(req.tp79Staff.department)?next():res.status(403).json({error:'Admin, Finance or Accounts only.'}));}
   app.get('/api/tp81/staff-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.81',storage:dbEnabled()?'postgres':'unavailable',paymentMode:PAYMENTS_MODE,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),decisionExecution:false,actualInstructionCreation:false});});
@@ -8616,6 +8741,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     res.json({rows:rows.slice(0,500),total:rows.length,writeEnabled:tp81Enabled(),note:'Drafts and pre-execution reviews only. Nothing is sent to a payment partner. Adjusted/multi-collection cases and rejection remain in manual review; exact approved service splits can be reviewed.'});
   }));
   app.get('/api/tp81/staff/handoff/:id',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);if(!tp81Decision(got))tp80Error(404,'No current recorded decision.');res.json(tp81View(got,req));}));
+  app.post('/api/tp89/staff/handoff/:id/check-collection',tp81Staff,tp80Guarded(async(req,res)=>res.json(await tp89CheckOriginal(tp80Get(req.params.id),req,req.body||{}))));
+  app.post('/api/tp89/staff/handoff/:id/record-collection',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);await tp89RecordOriginal(got,req,req.body||{});return res.json(tp81View(tp80Get(req.params.id),req));}));
   app.post('/api/tp81/staff/handoff/:id/action',tp81Staff,tp80Guarded(async(req,res)=>{
     const got=tp80Get(req.params.id);const plan=tp81Plan(got,req,req.body||{});
     await tp80Lock(got,()=>tp80Commit(got.tx,got.state,plan,req));
