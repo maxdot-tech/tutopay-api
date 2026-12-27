@@ -511,6 +511,7 @@ function applyCollectionCallbackUpdate(tx, provider, normStatus, reference, rawB
 }
 
 function applyPayoutCallbackUpdate(tx, normStatus, reference, rawBody) {
+  if(tx.sandboxSettlement91)return;
   markPartnerProcessing(tx, {
     payoutStatus: normStatus,
     lastPayoutReference: reference,
@@ -1484,6 +1485,7 @@ function openReconciliationExceptions(tx, target) {
 
 function reconciliationRequiredTargets(tx) {
   if (!tx || typeof tx !== "object") return [];
+  if(tx.sandboxSettlement91)return ['collection',...tx.sandboxSettlement91.legs.map(l=>l.party==='buyer'?'refund':'payout')];
   const targets = [];
   if (String(tx.paymentStatus || "").toLowerCase() === "paid") targets.push("collection");
   if (String((tx.disbursement && tx.disbursement.status) || "").toLowerCase() === "successful") targets.push("payout");
@@ -1500,6 +1502,7 @@ function reconciliationLifecycle(tx) {
   if (!tx || typeof tx !== "object") {
     return { expectedTargets: [], terminalPath: null, financeAction: null };
   }
+  if(tx.sandboxSettlement91)return {expectedTargets:reconciliationRequiredTargets(tx),terminalPath:'sandbox_split',financeAction:null};
   const txStatus = String(tx.status || "").toLowerCase();
   const payoutStatus = String((tx.disbursement && tx.disbursement.status) || "not_started").toLowerCase();
   const actionIsLive = (row) => !["cancelled","canceled","rejected","voided"].includes(String(row && row.status || "").toLowerCase());
@@ -1532,6 +1535,7 @@ function reconciliationLifecycle(tx) {
 }
 
 function refreshReconciliationWorkState(tx, actorPhone = null) {
+  if(tx.sandboxSettlement91)return tx.reconciliationWork;
   ensureTxReconDefaults(tx);
   const work = tx.reconciliationWork;
   const targets = reconciliationRequiredTargets(tx);
@@ -1568,6 +1572,7 @@ function refreshReconciliationWorkState(tx, actorPhone = null) {
 }
 
 function syncRefundCaseAfterAccountsReconciliation(tx, req, reconciled, note, at = nowIso()) {
+  if(tx.sandboxSettlement91)return;
   if (!tx || !tx.id || !tx.dispute) return null;
   const caseId = `CASE-${tx.id}`;
   const store = globalThis.__tpIssueCaseStore;
@@ -1820,8 +1825,8 @@ async function dbUpsertTransaction(tx) {
   await _pgPool.query(
     `INSERT INTO tutopay_transactions(id, data, updated_at)
      VALUES ($1, $2::jsonb, NOW())
-     ON CONFLICT (id) DO UPDATE SET data=CASE WHEN tutopay_transactions.data ? 'serviceAgreement83' THEN jsonb_set(EXCLUDED.data,'{serviceAgreement83}',tutopay_transactions.data->'serviceAgreement83',true) ELSE EXCLUDED.data END || CASE WHEN tutopay_transactions.data ? 'serviceJourney84' THEN jsonb_build_object('serviceJourney84',tutopay_transactions.data->'serviceJourney84') ELSE '{}'::jsonb END, updated_at=NOW()
-     WHERE NOT (COALESCE((tutopay_transactions.data->>'disputeActive')::boolean,false) AND COALESCE((tutopay_transactions.data->'dispute'->>'structuredClaim')::boolean,false)) OR (EXCLUDED.data->'dispute'->>'id'=tutopay_transactions.data->'dispute'->>'id' AND EXCLUDED.data->>'disputeActive'='true' AND EXCLUDED.data->>'status'='disputed')`,
+     ON CONFLICT (id) DO UPDATE SET data=CASE WHEN tutopay_transactions.data ? 'sandboxSettlement91' THEN tutopay_transactions.data || jsonb_build_object('archivedBy',COALESCE(EXCLUDED.data->'archivedBy','[]'::jsonb),'updatedAt',EXCLUDED.data->'updatedAt') ELSE (CASE WHEN tutopay_transactions.data ? 'serviceAgreement83' THEN jsonb_set(EXCLUDED.data,'{serviceAgreement83}',tutopay_transactions.data->'serviceAgreement83',true) ELSE EXCLUDED.data END || CASE WHEN tutopay_transactions.data ? 'serviceJourney84' THEN jsonb_build_object('serviceJourney84',tutopay_transactions.data->'serviceJourney84') ELSE '{}'::jsonb END) END, updated_at=NOW()
+     WHERE (tutopay_transactions.data ? 'sandboxSettlement91' AND tutopay_transactions.data->'sandboxSettlement91'=EXCLUDED.data->'sandboxSettlement91') OR (NOT (tutopay_transactions.data ? 'sandboxSettlement91') AND (NOT (COALESCE((tutopay_transactions.data->>'disputeActive')::boolean,false) AND COALESCE((tutopay_transactions.data->'dispute'->>'structuredClaim')::boolean,false)) OR (EXCLUDED.data->'dispute'->>'id'=tutopay_transactions.data->'dispute'->>'id' AND EXCLUDED.data->>'disputeActive'='true' AND EXCLUDED.data->>'status'='disputed')))`,
     [id, JSON.stringify(tx)]
   );
 }
@@ -1833,7 +1838,7 @@ async function dbUpsertRequest(rq) {
   await _pgPool.query(
     `INSERT INTO tutopay_requests(id, data, updated_at)
      VALUES ($1, $2::jsonb, NOW())
-     ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data, updated_at=NOW()`,
+     ON CONFLICT (id) DO UPDATE SET data=CASE WHEN tutopay_requests.data ? 'sandboxClosure91' THEN tutopay_requests.data || jsonb_build_object('archivedBy',COALESCE(EXCLUDED.data->'archivedBy','[]'::jsonb),'updatedAt',EXCLUDED.data->'updatedAt') ELSE EXCLUDED.data END, updated_at=NOW() WHERE NOT (tutopay_requests.data ? 'sandboxClosure91') OR tutopay_requests.data->'sandboxClosure91'=EXCLUDED.data->'sandboxClosure91'`,
     [id, JSON.stringify(rq)]
   );
 }
@@ -2045,6 +2050,19 @@ async function dbLoadOpsIntoMemory() {
   }
   for (const row of ev.rows) if (!referenced.has(String(row.id)))
     flag(String(row.case_id),'Evidence exists without its workflow reference.');
+  const settled=transactions.filter(t=>t.sandboxSettlement91);
+  for(const [id,st] of loaded)if(st.tp80?.handoff?.closure91&&!txById.get(String(st.txId))?.sandboxSettlement91)flag(id,'Closure exists without its transaction marker.');
+  for(const a of ia.rows.map(r=>r.data))if(a?.actionType==='tp91_finalize'&&!loaded.get(String(a.caseId))?.tp80?.handoff?.closure91)flag(a.caseId,'Closure audit exists without its stored closure.');
+  if(settled.length){
+    const lr=await _pgPool.query("SELECT id,tx_id,data FROM tutopay_ledger WHERE event_type IN ('sandbox_refund_verified','sandbox_provider_payment_verified')");
+    const lm=new Map(lr.rows.map(r=>[r.id,r]));
+    for(const t of settled){const r=tp91SettlementView(t,null,loaded,id=>recovery.get(id)),id='CASE-'+t.id;
+      if(!r||!ia.rows.some(x=>x.data?.caseId===id&&x.data.actionType==='tp91_finalize')||t.sandboxSettlement91.legs.some(l=>{const row=lm.get(l.ledgerId),d=row?.data;return !row||String(row.tx_id)!==String(t.id)||d.reference!==l.reference||d.meta?.financialTransactionId!==l.financialTransactionId||d.meta?.closureId!==r.id||d.currency!==r.railCurrency||Math.round(Number(d.amount)*100)!==l.amountMinor;})){flag(id,'Closed settlement transaction, case, audit or ledger mismatch. Do not re-execute.');continue;}
+      const b=await _pgPool.query("SELECT data FROM tutopay_service_booking_records WHERE id=$1 AND kind='booking'",[String(t.serviceBookingId)]);
+      if(b.rows[0]?.data?.sandboxClosure91!==r.id){flag(id,'Closed settlement booking does not match the closure.');continue;}
+      const rq=await _pgPool.query('SELECT data FROM tutopay_requests WHERE id=$1',[String(b.rows[0].data.requestId||'')]);if(rq.rows[0]?.data?.sandboxClosure91!==r.id)flag(id,'Closed settlement request does not match the closure.');
+    }
+  }
   // Publish only after every required DB read and validation succeeds.
   caseStore.clear();
   for (const [id,d] of loaded) caseStore.set(id,d);
@@ -3641,11 +3659,26 @@ function tpSetArchivedForUser(record, phone, archived) {
   record.archivedBy = Array.from(set);
   record.updatedAt = nowIso();
 }
+function tp91SettlementView(tx,party,store=globalThis.__tpIssueCaseStore,recovery=globalThis.__tp881CaseRecoveryReason){
+  const r=tx?.sandboxSettlement91,w=store?.get('CASE-'+tx?.id)?.tp80,h=w?.handoff;
+  if(!r||r.mode!=='mtn_sandbox'||r.caseId!=='CASE-'+tx.id||recovery?.(r.caseId)||w?.status!=='closed'||h?.status!=='closed'||h.closure91?.id!==r.id||tx.disputeActive!==false||tx.serviceFulfilmentStatus!=='case_resolved'||!['refunded','settled','partially_refunded'].includes(tx.status)||!Number.isSafeInteger(r.baseMinor)||!Number.isSafeInteger(r.buyerMinor)||!Number.isSafeInteger(r.providerMinor)||r.baseMinor<=0||r.baseMinor!==Math.round(Number(tx.amount)*100)||r.currency!==String(tx.currency||'ZMW')||r.buyerMinor<0||r.providerMinor<0||r.buyerMinor+r.providerMinor!==r.baseMinor||!Array.isArray(r.legs))return null;
+  const wanted=[['buyer',r.buyerMinor],['provider',r.providerMinor]].filter(x=>x[1]>0);
+  if(r.legs.length!==wanted.length||wanted.some(([side,amount])=>!r.legs.some(l=>l.party===side&&l.amountMinor===amount&&l.reference&&l.financialTransactionId&&h.execution90?.legs?.some(x=>x.state==='verified'&&x.party===side&&x.reference===l.reference&&x.amountMinor===amount&&x.financialTransactionId===l.financialTransactionId))))return null;
+  return {id:r.id,caseId:r.caseId,mode:r.mode,closedAt:r.closedAt,currency:r.currency,baseMinor:r.baseMinor,buyerMinor:r.buyerMinor,providerMinor:r.providerMinor,railCurrency:r.railCurrency,collectionReference:r.collectionReference,legs:r.legs.filter(l=>!party||l.party===(party==='buyer'?'buyer':'provider')).map(l=>({party:l.party,amountMinor:l.amountMinor,reference:l.reference,financialTransactionId:l.financialTransactionId,verifiedAt:l.verifiedAt}))};
+}
+function tp91ProjectTransaction(req,tx,result={...tx}){
+  if(!tx.sandboxSettlement91)return result;
+  const party=tpRequestPhoneMatches(req.user.phone,tx.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,tx.toPhone)?'seller':null;
+  result.sandboxSettlement91=party||isInternalStaffRole(req.user.role)||req.user.role==='admin'?tp91SettlementView(tx,party):null;
+  result.sandboxSettlementRecovery=!result.sandboxSettlement91;
+  if(party){delete result.reconciliationWork;delete result.reconNotes;}
+  return result;
+}
 function tpTerminalTransaction(tx) {
-  if (!tx || tx.disputeActive) return false;
+  if (!tx || tx.disputeActive || (tx.sandboxSettlement91&&!tp91SettlementView(tx,null))) return false;
   const st = String(tx.status || '').toLowerCase();
   const service = String(tx.serviceFulfilmentStatus || '').toLowerCase();
-  const terminalTx = new Set(['completed','released','refunded','cancelled','canceled','rejected','failed','expired','voided','settled']);
+  const terminalTx = new Set(['completed','released','refunded','partially_refunded','cancelled','canceled','rejected','failed','expired','voided','settled']);
   const terminalService = new Set(['completed','cancelled','canceled','case_resolved']);
   if (service && !terminalService.has(service) && !terminalTx.has(st)) return false;
   return terminalTx.has(st) || terminalService.has(service);
@@ -4181,7 +4214,7 @@ app.post("/api/transactions/:id/pay", requireAuth, payLimiter, idempotencyMiddle
   const id = req.params.id;
   const tx = transactions.find((t) => t.id === id);
   if (!tx) return res.status(404).json({ error: "Transaction not found" });
-  if (globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
+  if (tx.sandboxSettlement91 || globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
 
   const isBuyer = req.user.phone === tx.fromPhone && (req.user.role === "buyer" || req.user.role === "admin");
   const isAdmin = req.user.role === "admin";
@@ -4320,7 +4353,7 @@ app.post("/api/transactions/:id/payment/requery", requireAuth, requeryLimiter, i
   const id = req.params.id;
   const tx = transactions.find((t) => t.id === id);
   if (!tx) return res.status(404).json({ error: "Transaction not found" });
-  if (globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
+  if (tx.sandboxSettlement91 || globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
 
   const isBuyer = req.user.phone === tx.fromPhone && (req.user.role === "buyer" || req.user.role === "admin");
   const isSeller = req.user.phone === tx.toPhone && (req.user.role === "seller" || req.user.role === "admin");
@@ -4438,7 +4471,7 @@ app.post("/api/transactions/:id/payout", requireAuth, payoutLimiter, idempotency
   const id = String(req.params.id || "");
   const tx = transactions.find((t) => String(t.id) === id);
   if (!tx) return res.status(404).json({ error: "Transaction not found" });
-  if (globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
+  if (tx.sandboxSettlement91 || globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
 
   // Phase 2 segregation of duties: users and Admin approve workflow outcomes;
   // only Finance sends a validated instruction to the licensed partner rail.
@@ -4612,7 +4645,7 @@ app.get("/api/transactions", requireAuth, async (req, res) => {
   // Explicit authoritative delivery projection. Never infer payment from a UI status.
   res.set('X-TutoPay-Service-Build','0.69');
   res.set('Cache-Control','private, no-store, max-age=0');
-  const projected=view.filter(t=>tp76Visible(req,t)).map(t=>{const result=t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:{...t};const party=tpRequestPhoneMatches(req.user.phone,t.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,t.toPhone)?'seller':null;const c=globalThis.__tpIssueCaseStore?.get(`CASE-${t.id}`)?.tp80;if(party&&c&&t.disputeActive&&c.disputeId===String(t.dispute?.id||t.dispute?.openedAt||'')){result.case80={status:c.status,staffUpdate:globalThis.__tp88PublicUpdate?.(c,party)||null,duringService:!!c.claim?.duringService,stoppedAt:c.claim?.stoppedAt||null,offerCount:c.claim?.offers?.length||0,counterRequired:!!c.claim&&!c.claim.response&&c.claim.party!==party&&Date.parse(c.claim.counterDueAt)>Date.now(),openRequests:c.requests.filter(r=>r.party===party&&r.status==='open'&&Date.parse(r.dueAt)>Date.now()).length};}return result;});
+  const projected=view.filter(t=>tp76Visible(req,t)).map(t=>{const result=t.serviceBookingId?{...t,serviceDelivery:globalThis.__tp68DeliveryView(t,serviceReadError)}:{...t};const party=tpRequestPhoneMatches(req.user.phone,t.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,t.toPhone)?'seller':null;const c=globalThis.__tpIssueCaseStore?.get(`CASE-${t.id}`)?.tp80;if(party&&c&&t.disputeActive&&c.disputeId===String(t.dispute?.id||t.dispute?.openedAt||'')){result.case80={status:c.status,staffUpdate:globalThis.__tp88PublicUpdate?.(c,party)||null,duringService:!!c.claim?.duringService,stoppedAt:c.claim?.stoppedAt||null,offerCount:c.claim?.offers?.length||0,counterRequired:!!c.claim&&!c.claim.response&&c.claim.party!==party&&Date.parse(c.claim.counterDueAt)>Date.now(),openRequests:c.requests.filter(r=>r.party===party&&r.status==='open'&&Date.parse(r.dueAt)>Date.now()).length};}return tp91ProjectTransaction(req,t,result);});
   if(globalThis.__tp88ReadCaseMarkers)await globalThis.__tp88ReadCaseMarkers(req,projected);
   res.json(projected);
 });
@@ -4624,7 +4657,7 @@ app.post("/api/transactions/:id/action", requireAuth, idempotencyMiddleware, (re
   const tx = transactions.find((t) => t.id === id);
 
   if (!tx) return res.status(404).json({ error: "Transaction not found" });
-  if (globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
+  if (tx.sandboxSettlement91 || globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
   if (!action) return res.status(400).json({ error: "Missing action" });
   
     const isBuyer =
@@ -4786,7 +4819,7 @@ app.post("/api/transactions/:id/dispute", requireAuth, async (req, res) => {
   const id = req.params.id;
   const tx = transactions.find((t) => t.id === id);
   if (!tx) return res.status(404).json({ error: "Transaction not found" });
-  if (globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
+  if (tx.sandboxSettlement91 || globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
 
   const isBuyer =
     req.user.phone === tx.fromPhone && req.user.role === "buyer";
@@ -4861,7 +4894,7 @@ app.post("/api/transactions/:id/dispute/decision", requireAuth, (req, res) => {
   const id = req.params.id;
   const tx = transactions.find((t) => t.id === id);
   if (!tx) return res.status(404).json({ error: "Transaction not found" });
-  if (globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
+  if (tx.sandboxSettlement91 || globalThis.__tp80CaseBusy?.has(String(tx.id)) || (tx.disputeActive && tx.dispute?.structuredClaim)) return res.status(409).json({error:'Service claim under review. Use the case review workflow.'});
 
   if (globalThis.__tp881CaseRecoveryReason?.('CASE-'+tx.id)) return res.status(409).json({error:'Case recovery required. Contact Admin.'});
   const isSeller =
@@ -5128,7 +5161,7 @@ app.get("/api/archive", requireAuth, (req, res) => {
   const archivedTransactions = transactions.filter((tx) => (String(tx.fromPhone) === phone || String(tx.toPhone) === phone) && tpArchivedForUser(tx, phone));
   const archivedRequests = requests.filter((rq) => (tpRequestPhoneMatches(rq.fromPhone, phone) || tpRequestPhoneMatches(rq.toPhone, phone)) && tpArchivedForUser(rq, phone));
   const archivedItems = items.filter((it) => String(it.sellerPhone || '') === phone && !!it.archivedAt);
-  res.json({ ok:true, transactions: archivedTransactions.filter(t=>tp76Visible(req,t)), requests: archivedRequests.filter(r=>tp76Visible(req,r)), items: archivedItems.filter(i=>tp76Visible(req,i,'item')) });
+  res.json({ ok:true, transactions: archivedTransactions.filter(t=>tp76Visible(req,t)).map(t=>tp91ProjectTransaction(req,t)), requests: archivedRequests.filter(r=>tp76Visible(req,r)), items: archivedItems.filter(i=>tp76Visible(req,i,'item')) });
 });
 
 app.post("/api/archive/:kind/:id", requireAuth, async (req, res) => {
@@ -8260,7 +8293,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   };
 
   function tp88Mark(s,entry,party='both'){
-    if(!s)return;const labels={tp80_claim:'Case assigned for review',tp80_release:'Case assignment updated',tp80_note:'Case review updated',tp80_request:'Evidence requested',tp80_close_expired:'Evidence window updated',tp80_close_counter:'Response window closed',tp80_recommend:'Investigation submitted for Admin review',tp80_return:'Case returned for review',tp80_approve:'Admin decision recorded',tp81_prepare:'Decision sent for financial review',tp81_finance_claim:'Finance reviewing decision',tp81_finance_validate:'Finance review recorded',tp81_accounts_claim:'Accounts reviewing decision',tp81_accounts_review:'Accounts review recorded',tp81_return_to_risk:'Case returned for investigation',tp90_authorize:'Sandbox settlement testing authorized',tp90_verify_leg:'Sandbox transfer verification recorded'};
+    if(!s)return;const labels={tp80_claim:'Case assigned for review',tp80_release:'Case assignment updated',tp80_note:'Case review updated',tp80_request:'Evidence requested',tp80_close_expired:'Evidence window updated',tp80_close_counter:'Response window closed',tp80_recommend:'Investigation submitted for Admin review',tp80_return:'Case returned for review',tp80_approve:'Admin decision recorded',tp81_prepare:'Decision sent for financial review',tp81_finance_claim:'Finance reviewing decision',tp81_finance_validate:'Finance review recorded',tp81_accounts_claim:'Accounts reviewing decision',tp81_accounts_review:'Accounts review recorded',tp81_return_to_risk:'Case returned for investigation',tp90_authorize:'Sandbox settlement testing authorized',tp90_verify_leg:'Sandbox transfer verification recorded',tp91_finalize:'Verified sandbox settlement finalized'};
     const update={id:entry.id,at:entry.timestamp,label:labels[entry.actionType]||'Case review updated'};
     s.staffUpdates=s.staffUpdates||{};for(const p of ['buyer','seller'])if(party==='both'||party===p)s.staffUpdates[p]=update;
   }
@@ -8413,7 +8446,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   app.get('/api/tp80/staff/decisions',tp79Current,tp80Guarded(async(req,res)=>{if(!['admin','finance','accounts'].includes(req.tp79Staff.department))tp80Error(403,'Department not authorized.');const rows=issueCaseList().flatMap(c=>{const got=tp80Get(c.caseId),s=got.state.tp80;if(!tp80Managed(got.tx,got.state)||!s?.decision)return [];return [{caseId:c.caseId,txId:c.txId,status:s.status,outcome:s.decision.outcome,decidedAt:s.decision.at,amount:c.amount,currency:c.currency,service:tp76IsService(got.tx),note:s.decision.note,execution:s.decision.execution}];});res.json({rows:rows.slice(0,500),total:rows.length,note:'Recorded decisions only. No Finance instruction, payout or refund has been authorized for execution.'});}));
   app.get('/api/tp80/staff/case/:id/evidence/:docId',tp80Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);if(req.tp79Staff.department!=='admin')tp80Error(403,'Legacy evidence requires Admin oversight.');const d=(got.tx.disputeDocs||[]).find((d,i)=>tp80DocId(got.c,d,i)===req.params.docId);if(!d)tp80Error(404,'Evidence not found.');const name=String(d.filename||'');let remote;try{const u=new URL(d.url||'');if(u.protocol==='https:'&&u.hostname==='res.cloudinary.com'&&!u.username&&!u.password&&!u.port)remote=u.href;}catch(_){};logAudit(req,'tp80_evidence_access',{caseId:got.c.caseId,txId:got.tx.id,docId:req.params.docId});if(remote)return res.json({kind:'external',url:remote});if(!name||name!==path.basename(name)||!fs.existsSync(path.join(uploadDir,name)))tp80Error(404,'Evidence file unavailable.');res.set('Content-Type','application/octet-stream');return res.download(path.join(uploadDir,name),'evidence-'+String(req.params.docId).replace(/[^a-z0-9_-]/gi,'').slice(0,70));}));
   function tp80Participant(req,got){const u=findUserByPhone(req.user.phone);if(!tp75PublicAccount(u)||tp75Conflict(u)||tp76OwnRole(u,got.tx)!==tp76Role(req))tp80Error(403,'Open the matching commercial console.');const buyer=tp80Same(req.user.phone,got.tx.fromPhone),seller=tp80Same(req.user.phone,got.tx.toPhone);if(buyer===seller)tp80Error(403,'Only a distinct transaction participant can respond.');return buyer?'buyer':'seller';}
-  function tp80PublicView(got,party){const s=tp80Managed(got.tx,got.state)?got.state.tp80:null;return {active:!!got.tx.disputeActive,status:tp881Blocked(got.tx,got.state)?'recovery_required':s?.status||got.c.status,claim:s?.claim?{...s.claim,yourParty:party,canRespond:!tp881Blocked(got.tx,got.state)&&tp80Open(got.tx)&&tp83Pending(s)&&s.claim.party!==party&&Date.parse(s.claim.counterDueAt)>Date.now(),logistics:s.claim.logistics?{...s.claim.logistics,origin:s.claim.party===party?s.claim.logistics.origin:undefined,destination:s.claim.party===party?s.claim.logistics.destination:undefined}:null}:null,requests:(s?.requests||[]).filter(r=>r.party===party).map(r=>({id:r.id,instruction:r.instruction,kinds:tp82RequestKinds(r),status:r.status,requestedAt:r.requestedAt,dueAt:r.dueAt,response:r.response?{note:r.response.note,at:r.response.at,files:tp82Metadata(r)}:null})),staffUpdate:tp88PublicUpdate(s,party),decisionRecorded:!!s?.decision,approvedAllocation:s?.claim&&s.decision?.allocation?tp79Pick(s.decision.allocation,['baseMinor','currency','buyerMinor','providerMinor','adjustmentsRequireSeparateReview']):null,maxFiles:TP82_MAX_FILES-tp82FileCount(s,party),maxFileBytes:TP82_FILE_BYTES,maxTotalBytes:TP82_TOTAL_BYTES,videoAvailable:tp82VideoAvailable,revision:tp80Revision(got.tx,got.state)};}
+  function tp80PublicView(got,party){const s=tp80Managed(got.tx,got.state)?got.state.tp80:null;return {settlement:got.tx.sandboxSettlement91?tp91SettlementView(got.tx,party):null,active:!!got.tx.disputeActive,status:tp881Blocked(got.tx,got.state)?'recovery_required':s?.status||got.c.status,claim:s?.claim?{...s.claim,yourParty:party,canRespond:!tp881Blocked(got.tx,got.state)&&tp80Open(got.tx)&&tp83Pending(s)&&s.claim.party!==party&&Date.parse(s.claim.counterDueAt)>Date.now(),logistics:s.claim.logistics?{...s.claim.logistics,origin:s.claim.party===party?s.claim.logistics.origin:undefined,destination:s.claim.party===party?s.claim.logistics.destination:undefined}:null}:null,requests:(s?.requests||[]).filter(r=>r.party===party).map(r=>({id:r.id,instruction:r.instruction,kinds:tp82RequestKinds(r),status:r.status,requestedAt:r.requestedAt,dueAt:r.dueAt,response:r.response?{note:r.response.note,at:r.response.at,files:tp82Metadata(r)}:null})),staffUpdate:tp88PublicUpdate(s,party),decisionRecorded:!!s?.decision,approvedAllocation:s?.claim&&s.decision?.allocation?tp79Pick(s.decision.allocation,['baseMinor','currency','buyerMinor','providerMinor','adjustmentsRequireSeparateReview']):null,maxFiles:TP82_MAX_FILES-tp82FileCount(s,party),maxFileBytes:TP82_FILE_BYTES,maxTotalBytes:TP82_TOTAL_BYTES,videoAvailable:tp82VideoAvailable,revision:tp80Revision(got.tx,got.state)};}
   app.post('/api/transactions/:id/tp83-claim',requireAuth,tp80Guarded(async(req,res)=>{if(!tp80Enabled())tp80Error(503,'Case writes unavailable.');const tx=transactions.find(t=>String(t.id)===String(req.params.id));if(!tx)tp80Error(404,'Transaction not found');const party=tp80Participant(req,{tx});if(tp75SameAccount(tx.fromPhone,tx.toPhone))tp80Error(403,'Distinct accounts are required.');const result=await tp80Lock({tx},()=>tp83OpenClaim(tx,party,req.body||{},req));return res.json(result);}));
   app.post('/api/transactions/:id/tp83-counter',requireAuth,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id),party=tp80Participant(req,got),plan=tp83CounterPlan(got,req,party,req.body||{});await tp80Lock(got,()=>tp80Commit(got.tx,got.state,plan,req));return res.json(tp80PublicView(tp80Get(req.params.id),party));}));
   app.get('/api/transactions/:id/tp83-agreements',requireAuth,tp80Guarded(async(req,res)=>{const tx=transactions.find(t=>String(t.id)===String(req.params.id));if(!tx||!tx.serviceBookingId)tp80Error(404,'Service not found.');const party=tp80Participant(req,{tx});res.set('Cache-Control','private, no-store');return res.json(tp83AgreementView(tx,party));}));
@@ -8532,8 +8565,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   }
   app.get('/api/tp88/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res)));
   app.get('/api/tp89/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res,true)));
-  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.90',sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
-  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.90',sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.91',sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.91',sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
   app.get('/api/tp82/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.82',caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),privateEvidence:dbEnabled(),videos:await tp82VideoReady(),decisionExecution:false,maxFilesPerParty:TP82_MAX_FILES,maxFileBytes:TP82_FILE_BYTES,maxResponseBytes:TP82_TOTAL_BYTES});});
 
 
@@ -8772,7 +8805,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   function tp90View(got,req){
     const h=tp81Draft(got),e=h?.execution90;
     if(!h||(!e&&h.status!=='ready_for_execution_review'))return null;
-    const a=tp88Split(got),reason=tp90Block(got),expected=tp89Expected(got.tx);
+    const closed=h.closure91, a=closed?tp79Pick(got.tx.sandboxSettlement91||{},['baseMinor','currency','buyerMinor','providerMinor']):tp88Split(got),reason=closed?tp881Blocked(got.tx,got.state)||null:tp90Block(got),expected=tp89Expected(got.tx);
     return {enabled:tp90Enabled(),reason,allowed:tp90Options(got,req),allocation:a,railCurrency:e?.railCurrency||expected?.currency||null,collectionReference:expected?.reference||null,authorizedAt:e?.authorizedAt||null,authorizedBy:e?tp79Masked(e.authorizedBy):null,legs:e?e.legs.map(l=>({...tp79Pick(l,['party','amountMinor','reference','state','submittedAt','checkedAt','verifiedAt','financialTransactionId','message']),recipient:tp79Masked(l.payee)})):a?[{party:'buyer',amountMinor:a.buyerMinor,recipient:tp79Masked(got.tx.fromPhone),state:'not_authorized'},{party:'provider',amountMinor:a.providerMinor,recipient:tp79Masked(got.tx.toPhone),state:'not_authorized'}].filter(l=>l.amountMinor>0):[]};
   }
   async function tp90Persist(got,req,next,action,note){
@@ -8839,22 +8872,109 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     });
   }
 
+  // TP91 closes an already executed, independently verified sandbox service split.
+  // No partner request is made. A single PostgreSQL transaction posts all records or none.
+  function tp91Block(got,actions=financialActions){
+    const {tx,state:st}=got,h=tp81Draft(got),e=h?.execution90;
+    if(tx.sandboxSettlement91||h?.closure91)return 'This settlement is already finalized or needs recovery. Do not execute it again.';
+    const why=tp90Block(got,actions);if(why)return why;
+    if(h?.status!=='sandbox_settlement_verified_pending_closure'||st.tp80.status!==h.status||!e?.legs?.length)return 'All transfers must be independently verified before closure.';
+    const validDate=v=>Number.isFinite(Date.parse(v));
+    if(e.legs.some(l=>l.state!=='verified'||!tp81Same(l.submittedBy,h.finance.byPhone)||!tp81Same(l.verifiedBy,h.accounts.byPhone)||!validDate(l.submittedAt)||!validDate(l.checkedAt)||!validDate(l.verifiedAt)||Date.parse(l.verifiedAt)<Date.parse(l.submittedAt)||!String(l.financialTransactionId||'').trim()||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(l.reference))||new Set(e.legs.map(l=>l.financialTransactionId)).size!==e.legs.length)return 'Stored verified transfer facts are incomplete or inconsistent. Keep case open.';
+    if(!tx.serviceBookingId||!globalThis.__tp65ClassicEngine?.isLoaded?.())return 'The original service booking is unavailable. Refresh after the service engine loads.';
+    return null;
+  }
+  function tp91View(got,req){
+    const h=tp81Draft(got),closed=h?.closure91;
+    if(!h||(!closed&&h.status!=='sandbox_settlement_verified_pending_closure'))return null;
+    if(closed)return {closed:true,receipt:tp91SettlementView(got.tx,null),reason:tp881Blocked(got.tx,got.state)||null,allowed:false};
+    const why=tp91Block(got);
+    return {closed:false,reason:why,allowed:!why&&!tp80Busy.has(String(got.tx.id))&&req.tp79Staff?.department==='admin'&&tp81Same(tp81Decision(got)?.byPhone,req.user.phone)};
+  }
+  function tp91BookingBlock(b,tx){
+    if(!b||String(b.id)!==String(tx.serviceBookingId)||String(b.transactionId)!==String(tx.id)||!tp81Same(b.buyerPhone,tx.fromPhone)||!tp81Same(b.providerPhone,tx.toPhone)||String(b.itemCode)!==String(tx.itemCode)||tp89Minor(b.agreedPrice)!==tp89Minor(tx.amount)||b.sandboxClosure91||['completed','case_resolved','cancelled','canceled'].includes(String(b.status)))return 'Stored original booking is missing, already closed, or mismatched.';
+    const o=b.overrun70;if(b.servicePaymentReviewRequired||b.paymentVerificationRequired||o?.extensions?.length||o?.extraCharge||o?.discount||o?.pending||o?.settlementReviewRequired)return 'Stored booking has adjustments or payment checks requiring separate review.';
+    return null;
+  }
+  async function tp91Finalize(got,req,body){
+    const {tx,state:st}=got,why=tp91Block(got),note=tp80Clean(body.note);
+    if(req.tp79Staff?.department!=='admin'||!tp81Same(tp81Decision(got)?.byPhone,req.user.phone))tp80Error(403,'Only the Admin who authorized this settlement may close it.');
+    if(body.revision!==tp81Revision(got))tp80Error(409,'Case changed. Refresh the record.');
+    if(why)tp80Error(409,why);
+    if(body.confirmed!==true||note.length<8)tp80Error(400,'Confirm posting the verified sandbox settlement and record a note of at least 8 characters.');
+    return tp80Lock(got,async()=>{
+      const next=tp80Clone(st),h=next.tp80.handoff,e=h.execution90,a=tp88Split(got),at=nowIso(),id='TP91-'+h.id;
+      const receipt={id,caseId:st.caseId,mode:'mtn_sandbox',closedAt:at,currency:a.currency,baseMinor:a.baseMinor,buyerMinor:a.buyerMinor,providerMinor:a.providerMinor,railCurrency:e.railCurrency,collectionReference:e.collectionReference,legs:e.legs.map(l=>({party:l.party,amountMinor:l.amountMinor,reference:l.reference,financialTransactionId:l.financialTransactionId,verifiedAt:l.verifiedAt,ledgerId:'TP91-'+l.reference}))};
+      h.closure91={id,at,byPhone:req.user.phone,note};h.status='closed';next.tp80.status=next.status='closed';next.tp80.decision.execution='sandbox_verified_and_closed';next.updatedAt=at;next.closedAt=at;next.pendingAdminApproval=false;next.partnerActionRequired=false;next.partnerActionType=null;next.outcomeCode='sandbox_settlement_closed';
+      const entry={id:uuid(),timestamp:at,caseId:st.caseId,txId:tx.id,actionType:'tp91_finalize',policyCode:'TP91_SANDBOX',note,actorPhone:req.user.phone,actorRole:req.user.role,nextStatus:'closed'};tp88Mark(next.tp80,entry);
+      let committedTx,committedBooking,committedRequest,posted=[];
+      await tp80Commit(tx,st,{next,entry,verifyPersisted:async(persisted,client,saved)=>{
+        const q=await client.query('SELECT data FROM tutopay_financial_actions WHERE tx_id=$1 FOR UPDATE',[String(tx.id)]);
+        const reason=tp91Block({tx:persisted,state:saved,c:got.c},q.rows.map(row=>row.data));
+        if(reason||tp81Hash(tp81Facts(persisted))!==tp81Hash(tp81Facts(tx)))tp80Error(409,reason||'Stored transaction changed.');
+        // Strictly lock and validate the canonical service booking and linked request.
+        const bq=await client.query("SELECT data FROM tutopay_service_booking_records WHERE id=$1 AND kind='booking' FOR UPDATE",[String(persisted.serviceBookingId)]);
+        const b=bq.rows[0]?.data,bwhy=tp91BookingBlock(b,persisted);if(bwhy)tp80Error(409,bwhy);
+        const other=await client.query("SELECT id FROM tutopay_transactions WHERE id<>$1 AND (data->>'serviceBookingId'=$2 OR data->>'requestedServiceBookingId'=$2) AND (data->>'paymentStatus' IN ('paid','pending','processing','unknown') OR COALESCE(data->>'paidAt','')<>'') LIMIT 1",[String(tx.id),String(b.id)]);
+        if(other.rows.length)tp80Error(409,'Another paid or unresolved collection is linked to this booking; manual review required.');
+        if(!b.requestId)tp80Error(409,'Original linked service request is unavailable; keep the case open.');
+        if(b.requestId){
+          const rq=await client.query('SELECT data FROM tutopay_requests WHERE id=$1 FOR UPDATE',[String(b.requestId)]),r=rq.rows[0]?.data;
+          if(!r||String(r.serviceBookingId)!==String(b.id)||!tp81Same(r.fromPhone,persisted.fromPhone)||!tp81Same(r.toPhone,persisted.toPhone)||r.sandboxClosure91)tp80Error(409,'Linked request is unavailable or mismatched; no records posted.');
+          committedRequest=tp80Clone(r);Object.assign(committedRequest,{status:'answered',serviceWorkflowStatus:'case_resolved',workflowStatus:'case_resolved',transactionId:tx.id,serviceQueuePosition:null,sandboxClosure91:id,updatedAt:at,repliedAt:at,reply:{...(r.reply||{}),availability:'service_case_resolved',message:'Service agreement ended after verified sandbox settlement.'}});
+        }
+        for(const l of [...receipt.legs].sort((x,y)=>x.reference.localeCompare(y.reference))){
+          await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',['TP91-'+l.reference]);
+          const duplicate=await client.query("SELECT id FROM tutopay_ledger WHERE id=$1 OR ((event_type='sandbox_refund_verified' OR event_type='sandbox_provider_payment_verified') AND ((data->>'reference'=$2) OR (data->'meta'->>'financialTransactionId'=$3) OR tx_id=$4)) LIMIT 1",[l.ledgerId,l.reference,l.financialTransactionId,String(tx.id)]);
+          if(duplicate.rows.length)tp80Error(409,'A settlement ledger entry already exists; investigate before closing. Never resubmit.');
+        }
+        committedTx=tp80Clone(persisted);ensureTxReconDefaults(committedTx);
+        Object.assign(committedTx,{sandboxSettlement91:receipt,status:a.buyerMinor===a.baseMinor?'refunded':a.providerMinor===a.baseMinor?'settled':'partially_refunded',disputeActive:false,riskHold:false,serviceFulfilmentStatus:'case_resolved',updatedAt:at,completedAt:at,refundReconciled:a.buyerMinor>0,payoutReconciled:a.providerMinor>0,collectionReconciled:true});
+        committedTx.dispute={...committedTx.dispute,status:'resolved',resolvedAt:at,autoRefundAfter:null,outcome:'sandbox_settlement_closed'};
+        if(committedTx.caseReview)committedTx.caseReview={...committedTx.caseReview,status:'resolved',resolvedAt:at};
+        committedBooking=tp80Clone(b);Object.assign(committedBooking,{status:'case_resolved',serviceWorkflowStatus:'case_resolved',workflowStatus:'case_resolved',sandboxClosure91:id,disputeActive:false,caseResolvedAt:at,caseOutcome:'sandbox_settlement',reservationExpiresAt:null,paymentDueAt:null,settledAt:at,updatedAt:at});
+        committedBooking.history=[...(Array.isArray(b.history)?b.history:[]),{at,actor:'admin',action:'sandbox_settlement_case_closed',closureId:id}];
+        for(const l of receipt.legs){
+          const target=l.party==='buyer'?'refund':'payout',m={id:'MATCH-'+l.ledgerId,source:'mtn_sandbox_verified_transfer',target,status:'matched',expectedAmount:l.amountMinor/100,observedAmount:l.amountMinor/100,variance:0,partnerReference:l.reference,financialTransactionId:l.financialTransactionId,railCurrency:e.railCurrency,commercialCurrency:a.currency,commercialAmount:l.amountMinor/100,matchedAt:l.verifiedAt,matchedBy:h.accounts.byPhone,matchedByRole:'accounts',sandbox:true,closureId:id};
+          committedTx.reconciliationWork.matches.push(m);
+          committedTx.reconNotes.push({at,by:h.accounts.byPhone,target,status:'reconciled',note:'Already verified MTN sandbox transfer; no new transfer executed.',partnerReference:l.reference,observedAmount:l.amountMinor/100,railCurrency:e.railCurrency});
+          const row={id:l.ledgerId,timestamp:at,txId:tx.id,eventType:target==='refund'?'sandbox_refund_verified':'sandbox_provider_payment_verified',amount:l.amountMinor/100,currency:e.railCurrency,actorPhone:req.user.phone,actorRole:req.user.role,fromPhone:persisted.fromPhone,toPhone:persisted.toPhone,reference:l.reference,provider:'mtn_momo',statusSnapshot:{txStatus:committedTx.status,paymentStatus:'paid',disputeActive:false},notes:'Verified sandbox transfer posted on case closure; no additional payment.',meta:{sandbox:true,closureId:id,caseId:st.caseId,financialTransactionId:l.financialTransactionId,commercialCurrency:a.currency,commercialAmount:l.amountMinor/100,party:l.party}};
+          await client.query('INSERT INTO tutopay_ledger(id,ts,tx_id,event_type,data) VALUES($1,$2,$3,$4,$5::jsonb)',[row.id,at,String(tx.id),row.eventType,JSON.stringify(row)]);posted.push(row);
+        }
+        const targets=['collection',...receipt.legs.map(l=>l.party==='buyer'?'refund':'payout')];
+        Object.assign(committedTx.reconciliationWork,{status:'completed',terminalPath:'sandbox_split',expectedTargets:targets,confirmedTargets:targets,waitingTargets:[],completedAt:at,completedBy:h.accounts.byPhone,updatedAt:at});
+        committedTx.reconUpdatedAt=at;reconciliationWorkEvent(committedTx,req,'sandbox_settlement_closed','Verified sandbox transfers and collection matched; case closed.',{closureId:id});
+        await client.query('UPDATE tutopay_transactions SET data=$2::jsonb,updated_at=NOW() WHERE id=$1',[String(tx.id),JSON.stringify(committedTx)]);
+        await client.query('UPDATE tutopay_service_booking_records SET data=$2::jsonb,updated_at=NOW() WHERE id=$1',[String(b.id),JSON.stringify(committedBooking)]);
+        if(committedRequest)await client.query('UPDATE tutopay_requests SET data=$2::jsonb,updated_at=NOW() WHERE id=$1',[String(committedRequest.id),JSON.stringify(committedRequest)]);
+      }},req);
+      // Publish only after COMMIT. Classic caches retain object identity.
+      Object.assign(tx,committedTx);
+      const b=globalThis.__tp65ClassicEngine.bookings.find(x=>String(x.id)===String(committedBooking.id));if(b)Object.assign(b,committedBooking);
+      if(committedRequest){const r=requests.find(x=>String(x.id)===String(committedRequest.id));if(r)Object.assign(r,committedRequest);}
+      ledgerEntries.push(...posted);if(ledgerEntries.length>10000)ledgerEntries.splice(0,ledgerEntries.length-10000);
+      return receipt;
+    });
+  }
+
   function tp81View(got,req){
-    const h=tp81Draft(got),d=tp81Decision(got),tx=got.tx,st=got.state,f=tp81Facts(tx),checks=tp81Checks(tx,financialActions,st);
-    return {caseId:got.c.caseId,txId:tx.id,status:st.tp80?.status||got.c.status,decision:d?{outcome:d.outcome,at:d.at,note:d.note,approvedBy:tp79Masked(d.byPhone),allocation:tp88Split(got)}:null,
+    const h=tp81Draft(got),d=tp81Decision(got),tx=got.tx,st=got.state,f=tp81Facts(tx),closed=!!h?.closure91,checks=closed?[{label:'Finalized settlement record passes integrity checks',ok:!!tp91SettlementView(tx,null)},{label:'All nonzero sandbox transfers independently verified',ok:!!h.execution90?.legs?.length&&h.execution90.legs.every(l=>l.state==='verified')}]:tp81Checks(tx,financialActions,st);
+    return {caseId:got.c.caseId,txId:tx.id,status:st.tp80?.status||got.c.status,decision:d?{outcome:d.outcome,at:d.at,note:d.note,approvedBy:tp79Masked(d.byPhone),allocation:got.tx.sandboxSettlement91?tp79Pick(got.tx.sandboxSettlement91,['baseMinor','currency','buyerMinor','providerMinor']):tp88Split(got)}:null,
       transaction:{amount:f.amount,currency:f.currency,currencySource:f.currencySource,provider:f.paymentProvider,collectionReference:f.paymentRef,paymentStatus:f.paymentStatus,collectionMatched:tx.collectionReconciled===true,buyer:tp79Masked(f.buyer),seller:tp79Masked(f.seller),service:f.service,disputeActive:!!tx.disputeActive},
       draft:h?{id:h.id,kind:h.kind,status:h.status,commercialAmount:h.commercialAmount,currency:h.currency,allocation:h.allocation||null,beneficiary:h.beneficiary,createdAt:h.createdAt,prepareNote:h.prepareNote,finance:h.finance?{assignedTo:tp79Masked(h.finance.byPhone),assignedAt:h.finance.assignedAt,validatedAt:h.finance.validatedAt,validationNote:h.finance.validationNote}:null,accounts:h.accounts?{assignedTo:tp79Masked(h.accounts.byPhone),assignedAt:h.accounts.assignedAt,reviewedAt:h.accounts.reviewedAt,reviewNote:h.accounts.reviewNote,existingCollectionMatch:h.accounts.existingCollectionMatch}:null,exception:h.exception?{department:h.exception.department,note:h.exception.note,at:h.exception.at}:null,executionEnabled:false}:null,
-      executionReview:tp90View(got,req),collectionVerification:tp89CollectionView(got,req),checks:checks.concat([{label:'Existing original collection independently matched (required for Accounts sign-off)',ok:tx.collectionReconciled===true}],h?[{label:'Original draft amount, parties and collection reference unchanged',ok:tp81Hash(f)===h.factsHash}]:[]),supported:tp88Supported(got),writeEnabled:tp81Enabled(),allowed:tp81Options(got,req),revision:tp81Revision(got)};
+      executionReview:tp90View(got,req),closureReview:tp91View(got,req),collectionVerification:tp89CollectionView(got,req),checks:checks.concat([{label:'Existing original collection independently matched (required for Accounts sign-off)',ok:tx.collectionReconciled===true}],h?[{label:'Original draft amount, parties and collection reference unchanged',ok:tp81Hash(f)===h.factsHash}]:[]),supported:closed?!!tp91SettlementView(tx,null):tp88Supported(got),writeEnabled:tp81Enabled(),allowed:tp81Options(got,req),revision:tp81Revision(got)};
   }
   function tp81Staff(req,res,next){return tp79Current(req,res,()=>tp81Departments.includes(req.tp79Staff.department)?next():res.status(403).json({error:'Admin, Finance or Accounts only.'}));}
   app.get('/api/tp81/staff-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.81',storage:dbEnabled()?'postgres':'unavailable',paymentMode:PAYMENTS_MODE,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),decisionExecution:false,actualInstructionCreation:false});});
   app.get('/api/tp81/staff/handoffs',tp81Staff,tp80Guarded(async(req,res)=>{
-    const rows=issueCaseList().flatMap(c=>{const got=tp80Get(c.caseId),d=tp81Decision(got);if(!d)return [];const h=tp81Draft(got);return [{caseId:c.caseId,txId:c.txId,outcome:d.outcome,status:got.state.tp80.status,draftId:h?.id||null,amount:tp81Facts(got.tx).amount,currency:tp81Facts(got.tx).currency,decidedAt:d.at,financeAssigned:tp79Masked(h?.finance?.byPhone),accountsAssigned:tp79Masked(h?.accounts?.byPhone),execution:'disabled'}];});
-    res.json({rows:rows.slice(0,500),total:rows.length,writeEnabled:tp81Enabled(),note:'Review actions send no money. Separately authorized MTN sandbox test transfers are available in the Execution tab for eligible exact service splits; no live settlement or closure.'});
+    const rows=issueCaseList().flatMap(c=>{const got=tp80Get(c.caseId),d=tp81Decision(got);if(!d)return [];const h=tp81Draft(got);return [{caseId:c.caseId,txId:c.txId,outcome:d.outcome,status:got.state.tp80.status,sandboxClosed:!!h?.closure91,draftId:h?.id||null,amount:tp81Facts(got.tx).amount,currency:tp81Facts(got.tx).currency,decidedAt:d.at,financeAssigned:tp79Masked(h?.finance?.byPhone),accountsAssigned:tp79Masked(h?.accounts?.byPhone),execution:'disabled'}];});
+    res.json({rows:rows.slice(0,500),total:rows.length,writeEnabled:tp81Enabled(),note:'Review actions send no money. Separately authorized MTN sandbox test transfers are available in the Execution tab for eligible exact service splits; verified sandbox settlement may be closed by Admin. No live settlement.'});
   }));
-  app.get('/api/tp81/staff/handoff/:id',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);if(!tp81Decision(got))tp80Error(404,'No current recorded decision.');res.json(tp81View(got,req));}));
+  app.get('/api/tp81/staff/handoff/:id',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);if(!tp81Decision(got))tp80Error(404,'No current recorded decision.');if(got.state.tp80.status==='sandbox_settlement_verified_pending_closure')await globalThis.__tp65ClassicEngine?.load();res.json(tp81View(got,req));}));
   app.post('/api/tp89/staff/handoff/:id/check-collection',tp81Staff,tp80Guarded(async(req,res)=>res.json(await tp89CheckOriginal(tp80Get(req.params.id),req,req.body||{}))));
   app.post('/api/tp89/staff/handoff/:id/record-collection',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);await tp89RecordOriginal(got,req,req.body||{});return res.json(tp81View(tp80Get(req.params.id),req));}));
+  app.post('/api/tp91/staff/handoff/:id/finalize',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);await globalThis.__tp65ClassicEngine?.load();await tp91Finalize(got,req,req.body||{});res.json(tp81View(tp80Get(req.params.id),req));}));
+  app.get('/api/tp91/staff/recovery',tp80Staff,(req,res)=>{if(req.tp79Staff.department!=='admin')return res.status(403).json({error:'Admin only.'});res.json({restored:globalThis.__tp881CaseStoreHealth?.().restored===true,total:tp881Recovery.size,rows:[...tp881Recovery].slice(0,500).map(([caseId,reason])=>({caseId,reason,transactionPresent:transactions.some(t=>'CASE-'+t.id===caseId),casePresent:issueCaseStore.has(caseId)}))});});
   app.post('/api/tp90/staff/handoff/:id/execution/action',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);await tp90Action(got,req,req.body||{});res.json(tp81View(tp80Get(req.params.id),req));}));
   app.post('/api/tp81/staff/handoff/:id/action',tp81Staff,tp80Guarded(async(req,res)=>{
     const got=tp80Get(req.params.id);const plan=tp81Plan(got,req,req.body||{});
@@ -9100,7 +9220,7 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
       VALUES($1,$2,$3,$4,$5,$6::jsonb,NOW())
       ON CONFLICT(id) DO UPDATE SET kind=EXCLUDED.kind,item_code=EXCLUDED.item_code,
       provider_phone=EXCLUDED.provider_phone,buyer_phone=EXCLUDED.buyer_phone,
-      data=EXCLUDED.data,updated_at=NOW()`,
+      data=EXCLUDED.data,updated_at=NOW() WHERE NOT (tutopay_service_booking_records.data ? 'sandboxClosure91')`,
       [String(obj.id),kind,obj.itemCode||null,obj.providerPhone||null,obj.buyerPhone||null,JSON.stringify(obj)]);
   }
   async function load(){
@@ -9382,7 +9502,7 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
 
   function txFor(b){return (transactions||[]).find(tx=>String(tx.id)===String(b.transactionId||''));}
   function syncTx(b){
-    const tx=txFor(b);if(!tx)return null;if(globalThis.__tp80CaseBusy?.has(String(tx.id)))return tx;
+    const tx=txFor(b);if(!tx)return null;if(tx.sandboxSettlement91||globalThis.__tp80CaseBusy?.has(String(tx.id)))return tx;
     // v0.67: keep lifecycle aliases consistent with the Classic booking.
     if(b.serviceWorkflowStatus!=null)b.serviceWorkflowStatus=lower(b.status);
     if(b.workflowStatus!=null)b.workflowStatus=lower(b.status);
@@ -9453,6 +9573,7 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
   }
   function terminalServiceCaseOutcome(tx){
     if(!tx)return null;
+    if(tx.sandboxSettlement91)return 'sandbox_settlement';
     const ts=lower(tx.status), d=tx.dispute&&typeof tx.dispute==='object'?tx.dispute:{}, r=tx.caseReview&&typeof tx.caseReview==='object'?tx.caseReview:{};
     const ds=lower(d.status), decision=lower(r.decision&&r.decision.outcome || d.adminDecision&&d.adminDecision.outcome || '');
     if(['refunded','partially_refunded'].includes(ts)||['refunded','auto_refunded','seller_agreed_refund'].includes(ds)||decision==='refund')return 'refund';
@@ -9645,7 +9766,7 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
     if(typeof globalThis.__tp65Reconcile==='function')globalThis.__tp65Reconcile(bookings);
     const now=Date.now();
     for(const b of bookings){
-      const tx=txFor(b);if(globalThis.__tp80CaseBusy?.has(String(tx?.id))||tx?.disputeActive&&tx.dispute?.structuredClaim)continue;migrateBooking(b);const st=lower(b.status);
+      const tx=txFor(b);if(b.sandboxClosure91||tx?.sandboxSettlement91||globalThis.__tp80CaseBusy?.has(String(tx?.id))||tx?.disputeActive&&tx.dispute?.structuredClaim)continue;migrateBooking(b);const st=lower(b.status);
       const terminalOutcome=terminalServiceCaseOutcome(tx);
       if(tx&&terminalOutcome&&lower(b.status)!=='case_resolved'&&lower(b.status)!=='completed'){
         b.status='case_resolved';b.caseResolvedAt=tx.dispute&&tx.dispute.resolvedAt||nowIso();b.caseOutcome=terminalOutcome;b.reservationExpiresAt=null;b.paymentDueAt=null;b.updatedAt=b.caseResolvedAt;bookingHistory(b).push({at:b.updatedAt,actor:'system',action:'service_agreement_terminated_by_case',outcome:terminalOutcome});syncTx(b);updateLinkedRequest(b,'case_resolved');persist('booking',b).catch(()=>{});continue;
@@ -9910,7 +10031,7 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
       if(action==='accept_reschedule'){const s=streamById(b.streamId);const check=streamCanTake(s,b.proposedRescheduleAt,bookingDurationMinutes(b),b.turnaroundMinutes,b.id);if(!check.ok)return res.status(409).json({error:check.reason});const rescheduleReason=b.rescheduleReason;b.previousStartAt=b.proposedStartAt;b.proposedStartAt=b.proposedRescheduleAt;b.proposedRescheduleAt=null;b.rescheduleProposedBy=null;b.clientReadyAt=null;b.providerStartDeadline=null;b.startGraceEndsAt=null;b.startWindowExpiredAt=null;b.startExpiryReason=null;b.buyerRescheduleRequestedAt=null;if(rescheduleReason==='payment_missed'){b.status='agreement_ready';b.reservationExpiresAt=iso(Date.now()+AGREEMENT_SLOT_RESERVATION_MS);b.paymentDueAt=null;b.transactionId=null;b.rescheduleReason=null;updateLinkedRequest(b,'accept');bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'payment_missed_reschedule_accepted'});}else if(rescheduleReason==='missed_start'){b.status='booked';b.rescheduleReason=null;b.startGraceEndsAt=iso(startWindowDeadlineMs(b));if(b.providerDefaultedAt){b.lastProviderDefaultedAt=b.providerDefaultedAt;b.providerDefaultedAt=null;}updateLinkedRequest(b,'paid_reschedule_confirmed');bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'missed_start_reschedule_accepted',newStartAt:b.proposedStartAt});}else{b.providerPostponements=Number(b.providerPostponements||0)+1;b.status='booked';b.startGraceEndsAt=iso(startWindowDeadlineMs(b));bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'provider_reschedule_accepted'});}}else if(action==='decline_reschedule'){const rescheduleReason=b.rescheduleReason;b.proposedRescheduleAt=null;b.rescheduleProposedBy=null;if(rescheduleReason==='payment_missed'){b.status='reschedule_required_payment';bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'payment_missed_reschedule_declined'});}else if(rescheduleReason==='missed_start'){b.status='start_window_expired';b.rescheduleReason=null;bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'missed_start_reschedule_declined'});}else{b.status=serviceDateMs(b.proposedStartAt)<=Date.now()?'awaiting_client_start':'booked';bookingHistory(b).push({at:nowIso(),actor:'buyer',action:'provider_reschedule_declined'});}}else return res.status(400).json({error:'Choose accept_reschedule or decline_reschedule.'});
     } else return res.status(409).json({error:'No buyer response is required for this booking.'});b.updatedAt=nowIso();bookingHistory(b).push({at:b.updatedAt,actor:'buyer',action});const tx=syncTx(b);await persist('booking',b);res.json({ok:true,booking:b,transaction:tx?{...tx,serviceDelivery:globalThis.__tp68DeliveryView(tx)}:null,availability:snapshot(itemByCode(b.itemCode))});});
 
-  app.post('/api/services/bookings/:id/status',requireAuth,async(req,res)=>{try{await load();}catch(err){return res.status(503).json({error:'Service scheduling is unavailable. Please retry.'});}prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(b&&tp75PublicRole(tp76Role(req))&&tp75SameAccount(b.buyerPhone,b.providerPhone))return res.status(409).json({error:'Self-transaction requires staff review.'});if(!b)return res.status(404).json({error:'Booking not found.'});const action=lower(req.body&&req.body.action||req.body&&req.body.status),isBuyer=tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role==='buyer',isProvider=tpRequestPhoneMatches(req.user.phone,b.providerPhone)&&req.user.role==='seller',isAdmin=req.user.role==='admin';const st=lower(b.status),tx=txFor(b);if(globalThis.__tp80CaseBusy?.has(String(tx?.id)))return res.status(409).json({error:'Case action in progress. Retry shortly.'});if(b.disputeActive||tx&&(tx.disputeActive||lower(tx.status)==='disputed'))return res.status(409).json({error:'Service actions are paused while the issue is under review.'});
+  app.post('/api/services/bookings/:id/status',requireAuth,async(req,res)=>{try{await load();}catch(err){return res.status(503).json({error:'Service scheduling is unavailable. Please retry.'});}prune();const b=bookings.find(x=>String(x.id)===String(req.params.id));if(b&&tp75PublicRole(tp76Role(req))&&tp75SameAccount(b.buyerPhone,b.providerPhone))return res.status(409).json({error:'Self-transaction requires staff review.'});if(!b)return res.status(404).json({error:'Booking not found.'});const action=lower(req.body&&req.body.action||req.body&&req.body.status),isBuyer=tpRequestPhoneMatches(req.user.phone,b.buyerPhone)&&req.user.role==='buyer',isProvider=tpRequestPhoneMatches(req.user.phone,b.providerPhone)&&req.user.role==='seller',isAdmin=req.user.role==='admin';const st=lower(b.status),tx=txFor(b);if(b.sandboxClosure91||tx?.sandboxSettlement91||globalThis.__tp80CaseBusy?.has(String(tx?.id)))return res.status(409).json({error:'Case action in progress. Retry shortly.'});if(b.disputeActive||tx&&(tx.disputeActive||lower(tx.status)==='disputed'))return res.status(409).json({error:'Service actions are paused while the issue is under review.'});
     if(['client_ready','provider_start','provider_delivered','client_completed','extension_propose','extension_accept','extension_decline','extension_cancel','extension_pay','extension_recheck','extension_payment_cancel','extension_settlement_review','extension_review_now'].includes(action)&&(!tx||lower(tx.paymentStatus)!=='paid'||b.servicePaymentReviewRequired||b.paymentVerificationRequired||['cancelled','canceled','refunded','partially_refunded','completed','released','settled','failed'].includes(lower(tx.status))||!globalThis.__tp68DeliveryView(tx).verified))return res.status(409).json({error:'A verified, active protected payment is required for service delivery.'});
     if(ov71Busy.has(b.id))return res.status(409).json({error:'Extension payment verification is in progress. Try again shortly.'});
     if(['extension_pay','extension_recheck','extension_payment_cancel'].includes(action)){
@@ -12175,6 +12296,7 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
     return rec;
   }
   function nrTxStage(tx){
+    if(tx?.sandboxSettlement91)return tp91SettlementView(tx,null)?'Sandbox settlement closed':'Sandbox closure requires review';
     const s = nrRole(tx && tx.status);
     if (s === 'pending_payment') return 'Payment pending';
     if (s === 'pending') return 'Payment confirmed / awaiting seller action';
@@ -12262,13 +12384,14 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
     if (tx.holdStartedAt) add(tx.holdStartedAt, 'Seller held item', `Hold expires: ${tx.holdExpiresAt || 'not set'}.`, 'workflow');
     if (tx.transitStartedAt) add(tx.transitStartedAt, 'Delivery started', tx.deliveryPoint ? `Delivery point: ${tx.deliveryPoint}` : '', 'workflow');
     if (tx.status === 'delivered') add(tx.updatedAt || tx.transitStartedAt || nowIso(), 'Seller marked delivered', 'Awaiting buyer confirmation.', 'workflow');
-    if (tx.completedAt || tx.status === 'completed') add(tx.completedAt || tx.updatedAt || nowIso(), 'Transaction completed', 'Buyer confirmed collection/delivery. Release/payout workflow can be reviewed.', 'workflow');
+    if(tx.sandboxSettlement91)add(tx.sandboxSettlement91.closedAt,'Sandbox settlement closed','Admin finalized the independently verified test transfers. No live payment.', 'workflow');
+    else if (tx.completedAt || tx.status === 'completed') add(tx.completedAt || tx.updatedAt || nowIso(), 'Transaction completed', 'Buyer confirmed collection/delivery. Release/payout workflow can be reviewed.', 'workflow');
     if (tx.dispute && tx.dispute.openedAt) add(tx.dispute.openedAt, 'Dispute/issue opened', `${tx.dispute.type || 'issue'} · ${tx.dispute.reasonText || tx.dispute.reasonCode || ''}`, 'dispute');
     if (tx.dispute && tx.dispute.resolvedAt) add(tx.dispute.resolvedAt, 'Dispute/issue resolved', tx.dispute.status || '', 'dispute');
     if (tx.disbursement && tx.disbursement.initiatedAt) add(new Date(Number(tx.disbursement.initiatedAt)).toISOString(), 'Payout initiated', `Reference: ${tx.disbursement.referenceId || ''}`, 'payout');
     if (tx.disbursement && tx.disbursement.completedAt) add(new Date(Number(tx.disbursement.completedAt)).toISOString(), 'Payout completed', `Reference: ${tx.disbursement.referenceId || ''}`, 'payout');
 
-    for (const le of (ledgerEntries || []).filter(e => String(e.txId) === String(tx.id))) {
+    for (const le of (ledgerEntries || []).filter(e => String(e.txId) === String(tx.id)&&!['sandbox_refund_verified','sandbox_provider_payment_verified'].includes(e.eventType))) {
       add(le.timestamp, `Ledger: ${le.eventType}`, `${le.provider || ''}${le.reference ? ' · ref '+le.reference : ''}${le.notes ? ' · '+le.notes : ''}`, 'ledger');
     }
     const seen = new Set();
@@ -12340,11 +12463,12 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
       const id='tp77:'+tp77Hash([role,kind,target,key]);if(seen.has(id))return;seen.add(id);
       rows.push({id,consoleRole:role,targetKind:kind,targetId:target,title,message,createdAt:at||r.createdAt||null,severity,category:kind,actionLabel:'View',read:false});
     }
-    for(const n of legacy){const tx=transactions.find(t=>String(t.id)===String(n.txId));if(!tx)continue;
+    for(const n of legacy){const tx=transactions.find(t=>String(t.id)===String(n.txId));if(!tx||tx.sandboxSettlement91)continue;
       // Service lifecycle has its own stage notices; retain payment and dispute/overrun alerts.
       if(tp76IsService(tx)&&(/:buyer:action-needed:|:seller:new|:seller:completed|:rating:request:/.test(n.id)))continue;
       add(tx,'transaction',n.id,n.title,n.message,n.createdAt,n.severity);
     }
+    for(const t of transactions){const role=tp77RoleFor(user,t),r=role&&t.sandboxSettlement91&&tp91SettlementView(t,role==='buyer'?'buyer':'seller');if(r){const a=role==='buyer'?r.buyerMinor:r.providerMinor;add(t,'transaction',['tp91_settlement',r.id],role==='buyer'?'Sandbox refund finalized':'Sandbox settlement finalized',r.currency+' '+(a/100).toFixed(2)+' · Case closed. View your settlement receipt. Test funds only.',r.closedAt);}}
     // Per-party notifications for written evidence requests. No private case notes in inbox payloads.
     for(const t of transactions){const role=tp77RoleFor(user,t),j=t.serviceJourney84;if(!role||!j)continue;if(role==='buyer'&&j.arrivalWithinRadius&&!j.clientResponse&&!t.disputeActive&&['pending','held','in_transit','delivered'].includes(String(t.status)))add(t,'transaction',['tp84_arrival',j.arrivalAt],'Provider arrival recorded','Open Journey check to confirm or dispute arrival.',j.arrivalAt,'info');if(role!=='buyer'&&j.clientResponse)add(t,'transaction',['tp84_arrival_response',j.clientResponse.at],'Client arrival response recorded','Open Journey check to review the record.',j.clientResponse.at,'info');}
     for(const t of transactions){const role=tp77RoleFor(user,t);if(!role||!t.serviceAgreement83?.length)continue;const party=role==='buyer'?'buyer':'seller';for(const r of t.serviceAgreement83){if(!['partial_settlement','milestone'].includes(r.type)&&!r.response&&r.party!==party&&Date.parse(r.dueAt)>Date.now()&&!t.disputeActive&&['pending','held','in_transit','delivered'].includes(String(t.status)))add(t,'transaction',['tp83_agreement',r.id],'During-service agreement proposed','Open During service to review and respond.',r.at,'info');if(r.response&&r.party===party)add(t,'transaction',['tp83_agreement_response',r.id],'Service agreement '+r.response.choice,'Open your service transaction to review the record.',r.response.at,'info');}}
@@ -12423,7 +12547,15 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
     const tx = (transactions || []).find(t => String(t.id) === String(req.params.id));
     if (!tx) return res.status(404).json({ error:'Transaction not found' });
     if (!nrTxAccess(req, tx)) return res.status(403).json({ error:'Not allowed to view this transaction receipt.' });
+    if(tx.sandboxSettlement91&&!tp76Visible(req,tx))return res.status(403).send('Switch to the transaction console.');
     const receipt = nrReceipt(tx);
+    if(tx.sandboxSettlement91){
+      const party=tpRequestPhoneMatches(req.user.phone,tx.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,tx.toPhone)?'seller':null;
+      const r=tp91SettlementView(tx,party);
+      if(!r)return res.status(409).json({error:'Settlement record requires Admin recovery review.'});
+      receipt.sandboxSettlement=r;
+      receipt.text+='\n\nVERIFIED SANDBOX SETTLEMENT — TEST FUNDS ONLY\n'+r.id+' · '+r.closedAt+'\nBuyer refund: '+r.currency+' '+(r.buyerMinor/100).toFixed(2)+'\nProvider payment: '+r.currency+' '+(r.providerMinor/100).toFixed(2)+'\n'+r.legs.map(l=>l.party+': '+r.railCurrency+' '+(l.amountMinor/100).toFixed(2)+' · '+l.reference+' · '+l.financialTransactionId).join('\n')+'\nNot a real wallet balance or live settlement.\n';
+    }
     logAudit(req, 'transaction_receipt_viewed', { txId:tx.id, receiptNo:receipt.receiptNo });
     res.json({ ok:true, receipt });
   });
@@ -12432,7 +12564,15 @@ app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-stor
     const tx = (transactions || []).find(t => String(t.id) === String(req.params.id));
     if (!tx) return res.status(404).send('Transaction not found');
     if (!nrTxAccess(req, tx)) return res.status(403).send('Not allowed to view this transaction receipt.');
+    if(tx.sandboxSettlement91&&!tp76Visible(req,tx))return res.status(403).send('Switch to the transaction console.');
     const receipt = nrReceipt(tx);
+    if(tx.sandboxSettlement91){
+      const party=tpRequestPhoneMatches(req.user.phone,tx.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,tx.toPhone)?'seller':null;
+      const r=tp91SettlementView(tx,party);
+      if(!r)return res.status(409).json({error:'Settlement record requires Admin recovery review.'});
+      receipt.sandboxSettlement=r;
+      receipt.text+='\n\nVERIFIED SANDBOX SETTLEMENT — TEST FUNDS ONLY\n'+r.id+' · '+r.closedAt+'\nBuyer refund: '+r.currency+' '+(r.buyerMinor/100).toFixed(2)+'\nProvider payment: '+r.currency+' '+(r.providerMinor/100).toFixed(2)+'\n'+r.legs.map(l=>l.party+': '+r.railCurrency+' '+(l.amountMinor/100).toFixed(2)+' · '+l.reference+' · '+l.financialTransactionId).join('\n')+'\nNot a real wallet balance or live settlement.\n';
+    }
     logAudit(req, 'transaction_receipt_txt_downloaded', { txId:tx.id, receiptNo:receipt.receiptNo });
     res.setHeader('Content-Type','text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${receipt.receiptNo}.txt"`);
@@ -13495,6 +13635,7 @@ function persistFinancialAction(action) {
 function ensureFinancialAction(tx, opts={}) {
   const type = String(opts.type || '').toLowerCase();
   if (!tx || !tx.id) throw new Error('A transaction is required for a financial action.');
+  if(tx.sandboxSettlement91)throw new Error('Verified sandbox settlement already finalized; no new financial action.');
   if (!FINANCE_ACTION_TYPES.has(type)) throw new Error(`Unsupported financial action type: ${type}`);
   const sourceKey = String(opts.sourceKey || `${type}:${tx.id}`);
   let action = findFinancialActionBySource(sourceKey) || findOpenFinancialAction(tx.id, type);
@@ -13573,7 +13714,7 @@ function financeActionView(action) {
 }
 function syncFinancialActionsFromTransactions() {
   for (const tx of transactions) {
-    if(!tx || !tx.id || tx.disputeActive&&tx.dispute?.structuredClaim || globalThis.__tp80CaseBusy?.has(String(tx.id))) continue;
+    if(!tx || !tx.id || tx.sandboxSettlement91 || tx.disputeActive&&tx.dispute?.structuredClaim || globalThis.__tp80CaseBusy?.has(String(tx.id))) continue;
     const refundSignal = String(tx.status || '') === 'refund_authorized' ||
       String(tx.dispute && tx.dispute.status || '') === 'refund_authorized' ||
       ['authorized_pending_partner_execution','authorized_pending_finance_validation'].includes(String(tx.partnerProcessing && tx.partnerProcessing.refundStatus || ''));
@@ -13620,7 +13761,7 @@ function financeValidationChecks(action, tx) {
   const duplicates = financialActions.filter(row => row.actionId !== action.actionId && row.txId === action.txId && row.type === action.type && FINANCE_OPEN_STATUSES.has(String(row.status)));
   const openActionHolds = (Array.isArray(action.holds) ? action.holds : []).filter(row => String(row.status || 'open') === 'open');
   return [
-    {key:'structured_claim',label:'No protected structured service claim',ok:!tx||!globalThis.__tp80CaseBusy?.has(String(tx.id))&&!(tx.disputeActive&&tx.dispute?.structuredClaim),detail:'Structured case decisions are record-only, not executable.'},
+    {key:'structured_claim',label:'No protected structured service claim',ok:!tx||!tx.sandboxSettlement91&&!globalThis.__tp80CaseBusy?.has(String(tx.id))&&!(tx.disputeActive&&tx.dispute?.structuredClaim),detail:'Structured case decisions are record-only, not executable.'},
     {key:'service_adjustment',label:'Service adjusted settlement reviewed',ok:!tx||['collection','settlement_batch'].includes(String(action.type))||!(tx.serviceOverrun70?.settlementReviewRequired||globalThis.__tp65ClassicEngine?.bookings.find(b=>String(b.id)===String(tx.serviceBookingId))?.overrun70?.settlementReviewRequired),detail:'Adjusted services require a separate reconciled settlement; the routine payout route is disabled.'},
     {key:'authorization',label:'Valid authorisation' ,ok:!exceptional || !!(action.authorization && action.authorization.byPhone),detail:exceptional ? 'Admin authorisation is required for this exceptional action.' : 'Routine policy authorisation is permitted.'},
     {key:'amount',label:'Valid amount',ok:Number(action.amount) > 0 && (!tx || Number(action.amount) <= Number(tx.amount || action.amount)),detail:`${action.currency || 'ZMW'} ${Number(action.amount || 0).toFixed(2)}`},
@@ -17211,7 +17352,7 @@ try {
     for(const p of [b.buyerPhone||b.fromPhone,b.providerPhone||b.toPhone])notify(p,{type:'service_payment_expired',title:'Unpaid service reservation expired',message:'The payment deadline passed and the reserved slot was released. A fresh service enquiry can be submitted.',requestId:bid(b),itemCode:b.itemCode});
   }
   function reconcileOne(b) {
-    if(!b)return;let s=status(b);const all=txs(bid(b)), linked=all.filter(t=>same(b,t));
+    if(!b||b.sandboxClosure91)return;let s=status(b);const all=txs(bid(b)), linked=all.filter(t=>same(b,t));
     if(all.some(t=>!same(b,t)&&(paid(t)||outstanding(t)))&&['agreement_ready','payment_pending','payment_window_expired','rescheduled'].includes(s)){if(!b.servicePaymentReviewRequired){b.servicePaymentReviewRequired=true;history(b,'inconsistent_payment_requires_review');update(b);}return;}
     // Do not resurrect settled/declined requests. An unexpected late payment on a released slot requires review.
     if(['payment_window_expired','rescheduled'].includes(s)) {
