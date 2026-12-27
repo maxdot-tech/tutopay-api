@@ -1866,7 +1866,7 @@ async function dbUpsertTransaction(tx) {
     `INSERT INTO tutopay_transactions(id, data, updated_at)
      VALUES ($1, $2::jsonb, NOW())
      ON CONFLICT (id) DO UPDATE SET data=CASE WHEN tutopay_transactions.data ? 'sandboxSettlement91' THEN tutopay_transactions.data || jsonb_build_object('archivedBy',COALESCE(EXCLUDED.data->'archivedBy','[]'::jsonb),'updatedAt',EXCLUDED.data->'updatedAt') ELSE (CASE WHEN tutopay_transactions.data ? 'serviceAgreement83' THEN jsonb_set(EXCLUDED.data,'{serviceAgreement83}',tutopay_transactions.data->'serviceAgreement83',true) ELSE EXCLUDED.data END || CASE WHEN tutopay_transactions.data ? 'serviceJourney84' THEN jsonb_build_object('serviceJourney84',tutopay_transactions.data->'serviceJourney84') ELSE '{}'::jsonb END) END, updated_at=NOW()
-     WHERE (tutopay_transactions.data ? 'sandboxSettlement91' AND tutopay_transactions.data->'sandboxSettlement91'=EXCLUDED.data->'sandboxSettlement91') OR (NOT (tutopay_transactions.data ? 'sandboxSettlement91') AND (NOT (COALESCE((tutopay_transactions.data->>'disputeActive')::boolean,false) AND COALESCE((tutopay_transactions.data->'dispute'->>'structuredClaim')::boolean,false)) OR (EXCLUDED.data->'dispute'->>'id'=tutopay_transactions.data->'dispute'->>'id' AND EXCLUDED.data->>'disputeActive'='true' AND EXCLUDED.data->>'status'='disputed')))`,
+     WHERE NOT EXISTS (SELECT 1 FROM tutopay_tp911_retirements r WHERE r.tx_id=tutopay_transactions.id) AND ((tutopay_transactions.data ? 'sandboxSettlement91' AND tutopay_transactions.data->'sandboxSettlement91'=EXCLUDED.data->'sandboxSettlement91') OR (NOT (tutopay_transactions.data ? 'sandboxSettlement91') AND (NOT (COALESCE((tutopay_transactions.data->>'disputeActive')::boolean,false) AND COALESCE((tutopay_transactions.data->'dispute'->>'structuredClaim')::boolean,false)) OR (EXCLUDED.data->'dispute'->>'id'=tutopay_transactions.data->'dispute'->>'id' AND EXCLUDED.data->>'disputeActive'='true' AND EXCLUDED.data->>'status'='disputed'))))`,
     [id, JSON.stringify(tx)]
   );
 }
@@ -3711,6 +3711,7 @@ function tp91SettlementView(tx,party,store=globalThis.__tpIssueCaseStore,recover
 }
 function tp91ProjectTransaction(req,tx,result={...tx}){
   const retired=tp911PublicRetirement(tx);if(retired){result.historicalSandboxRetirement911=retired;delete result.case80;}
+  result.caseOpen912=!!globalThis.__tp912CaseOpen?.(tx);result.caseRecovery912=!retired&&!!globalThis.__tp881CaseRecoveryReason?.('CASE-'+tx.id);
   if(!tx.sandboxSettlement91)return result;
   const party=tpRequestPhoneMatches(req.user.phone,tx.fromPhone)?'buyer':tpRequestPhoneMatches(req.user.phone,tx.toPhone)?'seller':null;
   result.sandboxSettlement91=party||isInternalStaffRole(req.user.role)||req.user.role==='admin'?tp91SettlementView(tx,party):null;
@@ -3718,8 +3719,29 @@ function tp91ProjectTransaction(req,tx,result={...tx}){
   if(party){delete result.reconciliationWork;delete result.reconNotes;}
   return result;
 }
+// TP91.2: historical retirement authorizes personal archive metadata only.
+async function tp912ArchiveRetired(tx,phone,restore){
+  if(!dbEnabled()||!tp911Retired(tx))throw Error('Historical retirement is not verified.');
+  const caseId='CASE-'+tx.id,reason=tp881Recovery.get(caseId),client=await _pgPool.connect();
+  let updated,at;
+  try{
+    await client.query('BEGIN');
+    // Same row-lock order as historical retirement. No financial or workflow write.
+    const c=(await client.query('SELECT data FROM tutopay_issue_cases WHERE case_id=$1 FOR UPDATE',[caseId])).rows[0]?.data;
+    const t=(await client.query('SELECT data FROM tutopay_transactions WHERE id=$1 FOR UPDATE',[String(tx.id)])).rows[0]?.data;
+    const row=(await client.query('SELECT data FROM tutopay_tp911_retirements WHERE case_id=$1',[caseId])).rows[0]?.data;
+    if(!t||!c||!row||!tp911Retired(t,c,reason,new Map([[caseId,row]]))||!tp911Retired(tx)||tp911Fingerprint(t,c)!==tp911Fingerprint(tx,globalThis.__tpIssueCaseStore?.get(caseId)))throw Error('Historical retirement records changed; refresh and contact Admin.');
+    if(![String(t.fromPhone),String(t.toPhone)].includes(String(phone)))throw Error('This transaction does not belong to you.');
+    const next=new Set(tpArchivePhones(t));if(restore)next.delete(String(phone));else next.add(String(phone));
+    updated=[...next];at=nowIso();
+    const result=await client.query("UPDATE tutopay_transactions SET data=data || jsonb_build_object('archivedBy',$2::jsonb,'updatedAt',$3::text),updated_at=NOW() WHERE id=$1",[String(tx.id),JSON.stringify(updated),at]);
+    if(result.rowCount!==1)throw Error('Archive storage did not confirm the record.');
+    await client.query('COMMIT');
+    tx.archivedBy=updated;tx.updatedAt=at;
+  }catch(e){await client.query('ROLLBACK').catch(()=>{});throw e;}finally{client.release();}
+}
 function tpTerminalTransaction(tx) {
-  if (!tx || tx.disputeActive || (tx.sandboxSettlement91&&!tp91SettlementView(tx,null))) return false;
+  if (!tx || tx.disputeActive || globalThis.__tp881CaseRecoveryReason?.('CASE-'+tx.id) || (tx.sandboxSettlement91&&!tp91SettlementView(tx,null))) return false;
   const st = String(tx.status || '').toLowerCase();
   const service = String(tx.serviceFulfilmentStatus || '').toLowerCase();
   const terminalTx = new Set(['completed','released','refunded','partially_refunded','cancelled','canceled','rejected','failed','expired','voided','settled']);
@@ -5222,9 +5244,15 @@ app.post("/api/archive/:kind/:id", requireAuth, async (req, res) => {
     const tx = transactions.find((row) => String(row.id || '') === id);
     if (!tx) return res.status(404).json({ error:'Transaction not found.' });
     if (!isAdmin && String(tx.fromPhone) !== phone && String(tx.toPhone) !== phone) return res.status(403).json({ error:'This transaction does not belong to you.' });
-    if (!restore && !tpTerminalTransaction(tx)) return res.status(409).json({ error:'Active transactions cannot be archived. Complete, cancel or resolve the transaction first.' });
-    tpSetArchivedForUser(tx, phone, !restore);
-    if (dbEnabled()) await dbUpsertTransaction(tx);
+    const historical=tp911Retired(tx);
+    if (!restore && !historical && !tpTerminalTransaction(tx)) return res.status(409).json({ error:'Active transactions cannot be archived. Complete, cancel or resolve the transaction first.' });
+    if(historical){try{await tp912ArchiveRetired(tx,phone,restore);}catch(e){console.error('[TP912] Archive failed:',e.message);return res.status(409).json({error:'Historical archive could not be confirmed. Refresh and contact Admin if the issue persists.'});}}
+    else {
+      // Never route a quarantined historical retirement through a legacy full-record upsert.
+      if(tp911Retirements.has('CASE-'+tx.id))return res.status(409).json({error:'Historical retirement requires Admin recovery review.'});
+      tpSetArchivedForUser(tx, phone, !restore);
+      if (dbEnabled()) await dbUpsertTransaction(tx);
+    }
     logAudit(req, restore ? 'transaction_restored_from_archive' : 'transaction_archived_from_panel', { txId:tx.id });
     return res.json({ ok:true, kind:'transaction', action, id:tx.id });
   }
@@ -8612,8 +8640,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   }
   app.get('/api/tp88/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res)));
   app.get('/api/tp89/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res,true)));
-  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.91.1',recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
-  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.91.1',recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.91.2',recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.91.2',recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
   app.get('/api/tp82/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.82',caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),privateEvidence:dbEnabled(),videos:await tp82VideoReady(),decisionExecution:false,maxFilesPerParty:TP82_MAX_FILES,maxFileBytes:TP82_FILE_BYTES,maxResponseBytes:TP82_TOTAL_BYTES});});
 
 
@@ -9102,6 +9130,7 @@ function tp882CaseOpen(tx,store,recovery,retired=null){
   const legacyState=n(tx.caseReview?.status||store?.get(cid)?.status),legacyPending=!!tx.dispute&&!managed&&['awaiting_admin_decision','awaiting_admin_approval','awaiting_finance_execution','refund_executed_pending_reconciliation','awaiting_accounts_review','awaiting_finance_review'].includes(legacyState);
   return !!(recovery?.(cid)||tx.disputeActive||n(tx.status)==='disputed'||managed&&!['resolved','closed','completed'].includes(n(w.status))||pending||legacyPending);
 }
+globalThis.__tp912CaseOpen=tx=>tp882CaseOpen(tx,globalThis.__tpIssueCaseStore,globalThis.__tp881CaseRecoveryReason,globalThis.__tp911Retired);
 function tp882AccountCount(phone,deps=null){
   const e=deps||{txs:transactions,store:globalThis.__tpIssueCaseStore,recovery:globalThis.__tp881CaseRecoveryReason,same:tp75SameAccount,retired:globalThis.__tp911Retired};
   return new Set(e.txs.filter(t=>(e.same(phone,t.fromPhone)||e.same(phone,t.toPhone))&&tp882CaseOpen(t,e.store,e.recovery,e.retired)).map(t=>String(t.id))).size;
