@@ -2028,6 +2028,8 @@ async function dbLoadOpsIntoMemory() {
     // Do not guess approvals or recreate state from historical events.
     if (a?.caseId && /^(tp80_|tp81_|tp83_)/.test(String(a.actionType||'')) && !loaded.get(String(a.caseId))?.tp80)
       flag(String(a.caseId),'Managed case history exists without its workflow record.');
+    if (a?.caseId && /^tp90_/.test(String(a.actionType||'')) && !loaded.get(String(a.caseId))?.tp80?.handoff?.execution90)
+      flag(String(a.caseId),'Sandbox transfer history exists without its execution plan; do not resubmit.');
   }
   const files=new Map(ev.rows.map(f=>[String(f.id),f]));
   const referenced=new Set();
@@ -8258,7 +8260,7 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   };
 
   function tp88Mark(s,entry,party='both'){
-    if(!s)return;const labels={tp80_claim:'Case assigned for review',tp80_release:'Case assignment updated',tp80_note:'Case review updated',tp80_request:'Evidence requested',tp80_close_expired:'Evidence window updated',tp80_close_counter:'Response window closed',tp80_recommend:'Investigation submitted for Admin review',tp80_return:'Case returned for review',tp80_approve:'Admin decision recorded',tp81_prepare:'Decision sent for financial review',tp81_finance_claim:'Finance reviewing decision',tp81_finance_validate:'Finance review recorded',tp81_accounts_claim:'Accounts reviewing decision',tp81_accounts_review:'Accounts review recorded',tp81_return_to_risk:'Case returned for investigation'};
+    if(!s)return;const labels={tp80_claim:'Case assigned for review',tp80_release:'Case assignment updated',tp80_note:'Case review updated',tp80_request:'Evidence requested',tp80_close_expired:'Evidence window updated',tp80_close_counter:'Response window closed',tp80_recommend:'Investigation submitted for Admin review',tp80_return:'Case returned for review',tp80_approve:'Admin decision recorded',tp81_prepare:'Decision sent for financial review',tp81_finance_claim:'Finance reviewing decision',tp81_finance_validate:'Finance review recorded',tp81_accounts_claim:'Accounts reviewing decision',tp81_accounts_review:'Accounts review recorded',tp81_return_to_risk:'Case returned for investigation',tp90_authorize:'Sandbox settlement testing authorized',tp90_verify_leg:'Sandbox transfer verification recorded'};
     const update={id:entry.id,at:entry.timestamp,label:labels[entry.actionType]||'Case review updated'};
     s.staffUpdates=s.staffUpdates||{};for(const p of ['buyer','seller'])if(party==='both'||party===p)s.staffUpdates[p]=update;
   }
@@ -8530,8 +8532,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   }
   app.get('/api/tp88/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res)));
   app.get('/api/tp89/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res,true)));
-  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.89',collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
-  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.89',collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.90',sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.90',sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
   app.get('/api/tp82/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.82',caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),privateEvidence:dbEnabled(),videos:await tp82VideoReady(),decisionExecution:false,maxFilesPerParty:TP82_MAX_FILES,maxFileBytes:TP82_FILE_BYTES,maxResponseBytes:TP82_TOTAL_BYTES});});
 
 
@@ -8727,22 +8729,133 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
     const blocker=tp89CollectionEligibility(got,req);
     return {available:!blocker,reason:blocker,expected:expected||null,recorded:match?{id:match.id,reference:match.partnerReference,financialTransactionId:match.financialTransactionId,observedAmount:match.observedAmount,railCurrency:match.railCurrency,matchedAt:match.matchedAt,source:match.source}:null};
   }
+  // TP90: separately authorized, exact structured service settlement TEST transfers.
+  // Never reuse legacy financial-action callbacks (a split has independent legs).
+  // Case, dispute hold and real-world settlement/ledger flags remain unchanged.
+  const tp90Enabled=()=>tp81Enabled()&&tp89Sandbox()&&String(process.env.MOMO_TARGET_ENV||'').trim()==='sandbox'&&String(process.env.TP90_SANDBOX_EXECUTION||'')==='true'&&['MTN_DISBURSEMENT_SUB_KEY','MTN_DISBURSEMENT_APIUSER','MTN_DISBURSEMENT_APIKEY'].every(k=>!!String(process.env[k]||'').trim());
+  function tp90Phone(v){
+    let s=String(v||'').trim().replace(/^\+/,'');
+    if(/^0\d{9}$/.test(s))s='260'+s.slice(1);
+    else if(/^2600\d{9}$/.test(s))s='260'+s.slice(4);
+    return /^260\d{9}$/.test(s)?s:null;
+  }
+  function tp90Block(got,actions=financialActions){
+    const {tx,state:st}=got,h=tp81Draft(got),d=tp81Decision(got),s=st.tp80,expected=tp89Expected(tx),match=h?.originalCollectionMatch;
+    if(!tp90Enabled())return 'Sandbox execution is disabled or not fully configured. Requires TP90_SANDBOX_EXECUTION=true, existing MTN sandbox mode and target, and sandbox disbursement credentials.';
+    if(tp881Blocked(tx,st)||!tp80Open(tx)||!h||!d||!tx.riskHold)return 'The case or dispute hold is not available.';
+    if(!tp88Split(got)||!tp89DraftMatches(got)||!tp81Checks(tx,actions,st).every(c=>c.ok))return 'Only exact approved service splits without adjustments, prior settlement instructions or conflicts are supported.';
+    if(!h.finance?.validatedAt||!h.accounts?.reviewedAt||!h.accounts.existingCollectionMatch||h.accounts.collectionReference!==tx.paymentRef)return 'Finance validation and independent Accounts sign-off must be completed.';
+    const actors=[s.recommendation?.byPhone,d.byPhone,h.finance.byPhone,h.accounts.byPhone];
+    if(actors.some(p=>!p)||actors.some((a,i)=>actors.slice(i+1).some(b=>tp81Same(a,b))))return 'Four distinct Risk, Admin, Finance and Accounts reviewers are required.';
+    if(!expected||!match||match.source!=='mtn_sandbox_status_api'||match.status!=='matched'||match.partnerReference!==expected.reference||match.externalId!==expected.externalId||match.railCurrency!==expected.currency||tp89Minor(match.observedAmount)!==expected.amountMinor||!match.financialTransactionId||!tp81Same(match.matchedBy,h.accounts.byPhone)||!tx.collectionReconciled||!(tx.reconciliationWork?.matches||[]).some(m=>m.id===match.id&&m.status==='matched'&&m.partnerReference===match.partnerReference&&m.financialTransactionId===match.financialTransactionId&&m.railCurrency===match.railCurrency&&tp89Minor(m.observedAmount)===expected.amountMinor))return 'A durable original MTN sandbox collection match made by the Accounts reviewer is required.';
+    if(!tp90Phone(tx.fromPhone)||!tp90Phone(tx.toPhone)||tp90Phone(tx.fromPhone)===tp90Phone(tx.toPhone))return 'The two original Zambian wallet numbers could not be validated.';
+    const e=h.execution90;
+    if(!e&&issueActions.some(a=>a.caseId===st.caseId&&/^tp90_/.test(String(a.actionType||''))))return 'Execution history exists without its plan; Admin recovery required. Never resubmit.';
+    if(e){
+      const a=tp88Split(got),wanted=[['buyer',a.buyerMinor,tp90Phone(tx.fromPhone)],['provider',a.providerMinor,tp90Phone(tx.toPhone)]].filter(x=>x[1]>0);
+      if(e.mode!=='mtn_sandbox'||e.collectionMatchId!==match.id||e.collectionReference!==expected.reference||e.railCurrency!==expected.currency||e.draftId!==h.id||!tp81Same(e.authorizedBy,d.byPhone)||!Array.isArray(e.legs)||e.legs.length!==wanted.length||e.legs.some((l,i)=>l.party!==wanted[i][0]||l.amountMinor!==wanted[i][1]||l.payee!==wanted[i][2]||!l.reference||l.externalId!==l.reference)||new Set(e.legs.map(l=>l.reference)).size!==wanted.length)return 'Stored execution plan differs from the authorized settlement. Admin investigation required.';
+    }
+    return null;
+  }
+  function tp90Options(got,req,ignoreBusy=false){
+    const h=tp81Draft(got),e=h?.execution90,role=req.tp79Staff?.department,p=req.user.phone;
+    if(tp90Block(got)||(!ignoreBusy&&tp80Busy.has(String(got.tx.id))))return [];
+    if(!e)return h.status==='ready_for_execution_review'&&role==='admin'&&tp81Same(tp81Decision(got).byPhone,p)?[{action:'authorize'}]:[];
+    const l=e.legs.find(x=>x.state!=='verified');if(!l)return [];
+    if(role==='finance'&&tp81Same(h.finance.byPhone,p)){
+      if(l.state==='authorized')return [{action:'submit_leg',reference:l.reference}];
+      if(['submitting','submitted','unknown','pending','failed','mismatch','successful'].includes(l.state))return [{action:'check_leg',reference:l.reference}];
+    }
+    if(role==='accounts'&&tp81Same(h.accounts.byPhone,p)&&l.state==='successful')return [{action:'verify_leg',reference:l.reference}];
+    return [];
+  }
+  function tp90View(got,req){
+    const h=tp81Draft(got),e=h?.execution90;
+    if(!h||(!e&&h.status!=='ready_for_execution_review'))return null;
+    const a=tp88Split(got),reason=tp90Block(got),expected=tp89Expected(got.tx);
+    return {enabled:tp90Enabled(),reason,allowed:tp90Options(got,req),allocation:a,railCurrency:e?.railCurrency||expected?.currency||null,collectionReference:expected?.reference||null,authorizedAt:e?.authorizedAt||null,authorizedBy:e?tp79Masked(e.authorizedBy):null,legs:e?e.legs.map(l=>({...tp79Pick(l,['party','amountMinor','reference','state','submittedAt','checkedAt','verifiedAt','financialTransactionId','message']),recipient:tp79Masked(l.payee)})):a?[{party:'buyer',amountMinor:a.buyerMinor,recipient:tp79Masked(got.tx.fromPhone),state:'not_authorized'},{party:'provider',amountMinor:a.providerMinor,recipient:tp79Masked(got.tx.toPhone),state:'not_authorized'}].filter(l=>l.amountMinor>0):[]};
+  }
+  async function tp90Persist(got,req,next,action,note){
+    const at=nowIso(),h=next.tp80.handoff,e=h.execution90;
+    h.status=e.legs.every(l=>l.state==='verified')?'sandbox_settlement_verified_pending_closure':e.legs.every(l=>l.state==='authorized')?'sandbox_execution_authorized':'sandbox_execution_in_progress';
+    next.status=next.tp80.status=h.status;next.updatedAt=at;
+    const entry={id:uuid(),timestamp:at,caseId:got.state.caseId,txId:got.tx.id,actionType:'tp90_'+action,policyCode:'TP90_SANDBOX',note,actorPhone:req.user.phone,actorRole:req.user.role,nextStatus:h.status};
+    if(action==='authorize'||h.status==='sandbox_settlement_verified_pending_closure')tp88Mark(next.tp80,entry);
+    await tp80Commit(got.tx,got.state,{next,entry,verifyPersisted:async(persisted,client,saved)=>{
+      const q=await client.query('SELECT data FROM tutopay_financial_actions WHERE tx_id=$1 FOR UPDATE',[String(got.tx.id)]);
+      const why=tp90Block({tx:persisted,state:saved,c:got.c},q.rows.map(r=>r.data));
+      if(why||tp81Hash(tp81Facts(persisted))!==tp81Hash(tp81Facts(got.tx)))tp80Error(409,why||'Stored financial context changed.');
+    }},req);
+  }
+  async function tp90SubmitSandbox(l,currency){
+    if(!tp90Enabled())throw Error('Sandbox mode not enabled.');
+    const token=await momoGetToken('disbursement');if(!token)throw Error('No sandbox token.');
+    // One POST only; no retry or callback. The reference is committed before this call.
+    const response=await fetch('https://sandbox.momodeveloper.mtn.com/disbursement/v1_0/transfer',{method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),headers:{Authorization:'Bearer '+token,'Ocp-Apim-Subscription-Key':process.env.MTN_DISBURSEMENT_SUB_KEY,'X-Reference-Id':l.reference,'X-Target-Environment':'sandbox','Content-Type':'application/json'},body:JSON.stringify({amount:(l.amountMinor/100).toFixed(2),currency,externalId:l.externalId,payee:{partyIdType:'MSISDN',partyId:l.payee},payerMessage:'TutoPay sandbox settlement test',payeeNote:'TutoPay sandbox settlement test'})});
+    return response.status===202;
+  }
+  function tp90Observed(raw,l,currency){
+    const c=tp89PartnerComparison(raw,{externalId:l.externalId,amountMinor:l.amountMinor,currency});
+    const samePayee=raw?.payee?.partyIdType==='MSISDN'&&tp90Phone(raw.payee.partyId)===l.payee;
+    if(c.observed.status==='PENDING')return {state:'pending',message:'Partner processing. Refresh status using the SAME reference.'};
+    if(c.observed.status==='FAILED')return {state:'failed',message:'Partner reports FAILED. Escalate to Admin; no second submission is allowed.'};
+    if(!c.matched||!samePayee)return {state:'mismatch',message:'Partner result incomplete or mismatched. Escalate; never submit again.'};
+    return {state:'successful',financialTransactionId:c.observed.financialTransactionId,message:'Exact successful sandbox result confirmed.'};
+  }
+  async function tp90Action(got,req,body){
+    const note=tp80Clean(body.note),action=String(body.action||''),ref=String(body.reference||'');
+    if(body.revision!==tp81Revision(got))tp80Error(409,'Record changed. Refresh first.');
+    const why=tp90Block(got);if(why)tp80Error(409,why);
+    if(!tp90Options(got,req).some(o=>o.action===action&&String(o.reference||'')===ref))tp80Error(403,'Action unavailable for this role, assignment or stage.');
+    if(note.length<8||body.confirmed!==true)tp80Error(400,'Confirm the sandbox action and enter a note of at least 8 characters.');
+    return tp80Lock(got,async()=>{
+      const next=tp80Clone(got.state),h=next.tp80.handoff,at=nowIso();
+      if(action==='authorize'){
+        const expected=tp89Expected(got.tx),allocation=tp88Split(got);let raw;
+        try{raw=await momoGetRequestToPayStatus(expected.reference);}catch(e){tp80Error(502,'Original sandbox collection unavailable. Nothing authorized.');}
+        const cmp=tp89PartnerComparison(raw,expected);
+        if(!cmp.matched||cmp.observed.financialTransactionId!==h.originalCollectionMatch.financialTransactionId||raw?.payer?.partyIdType!=='MSISDN'||tp90Phone(raw.payer.partyId)!==tp90Phone(got.tx.fromPhone))tp80Error(409,'Original sandbox collection or payer could not be independently reconfirmed. No authorization recorded.');
+        const legs=[['buyer',allocation.buyerMinor,tp90Phone(got.tx.fromPhone)],['provider',allocation.providerMinor,tp90Phone(got.tx.toPhone)]].filter(x=>x[1]>0).map(([party,amountMinor,payee])=>{const reference=uuid();return {party,amountMinor,payee,reference,externalId:reference,state:'authorized'};});
+        h.execution90={mode:'mtn_sandbox',draftId:h.id,collectionReference:expected.reference,collectionMatchId:h.originalCollectionMatch.id,railCurrency:expected.currency,authorizedBy:req.user.phone,authorizedAt:at,authorizationNote:note,legs};
+        await tp90Persist(got,req,next,action,note);return;
+      }
+      const e=h.execution90,l=e.legs.find(x=>x.reference===ref);
+      if(action==='submit_leg'){
+        l.state='submitting';l.submittedAt=at;l.submittedBy=req.user.phone;
+        await tp90Persist(got,req,next,'submit_intent',note);
+        // Durable intent is already recorded. Even a crash after the POST permits status checks, never a repeated POST.
+        let accepted=false;try{accepted=await tp90SubmitSandbox(l,e.railCurrency);}catch(_){}
+        const committed={...got,state:next},after=tp80Clone(next),leg=after.tp80.handoff.execution90.legs.find(x=>x.reference===ref);
+        leg.state=accepted?'submitted':'unknown';leg.message=accepted?'Transfer accepted for processing. Not yet successful.':'Submission outcome uncertain. Check the same reference; never resubmit.';
+        await tp90Persist(committed,req,after,'submit_result',leg.message);return;
+      }
+      let raw;try{raw=await momoGetTransferStatus(ref);}catch(_){tp80Error(502,'Sandbox status not available yet. Keep the existing reference; do not resubmit.');}
+      const observed=tp90Observed(raw,l,e.railCurrency);
+      const oldId=l.financialTransactionId;
+      if(observed.state==='successful'&&(oldId&&oldId!==observed.financialTransactionId||e.legs.some(x=>x.reference!==ref&&x.financialTransactionId===observed.financialTransactionId))){observed.state='mismatch';observed.message='Partner financial reference changed or is duplicated. Escalate to Admin.';delete observed.financialTransactionId;}
+      Object.assign(l,observed,{checkedAt:at});
+      if(action==='verify_leg'&&observed.state==='successful'&&oldId===observed.financialTransactionId){l.state='verified';l.verifiedAt=at;l.verifiedBy=req.user.phone;l.message='Independent Accounts sandbox verification recorded.';}
+      await tp90Persist(got,req,next,action,note);
+    });
+  }
+
   function tp81View(got,req){
     const h=tp81Draft(got),d=tp81Decision(got),tx=got.tx,st=got.state,f=tp81Facts(tx),checks=tp81Checks(tx,financialActions,st);
     return {caseId:got.c.caseId,txId:tx.id,status:st.tp80?.status||got.c.status,decision:d?{outcome:d.outcome,at:d.at,note:d.note,approvedBy:tp79Masked(d.byPhone),allocation:tp88Split(got)}:null,
       transaction:{amount:f.amount,currency:f.currency,currencySource:f.currencySource,provider:f.paymentProvider,collectionReference:f.paymentRef,paymentStatus:f.paymentStatus,collectionMatched:tx.collectionReconciled===true,buyer:tp79Masked(f.buyer),seller:tp79Masked(f.seller),service:f.service,disputeActive:!!tx.disputeActive},
       draft:h?{id:h.id,kind:h.kind,status:h.status,commercialAmount:h.commercialAmount,currency:h.currency,allocation:h.allocation||null,beneficiary:h.beneficiary,createdAt:h.createdAt,prepareNote:h.prepareNote,finance:h.finance?{assignedTo:tp79Masked(h.finance.byPhone),assignedAt:h.finance.assignedAt,validatedAt:h.finance.validatedAt,validationNote:h.finance.validationNote}:null,accounts:h.accounts?{assignedTo:tp79Masked(h.accounts.byPhone),assignedAt:h.accounts.assignedAt,reviewedAt:h.accounts.reviewedAt,reviewNote:h.accounts.reviewNote,existingCollectionMatch:h.accounts.existingCollectionMatch}:null,exception:h.exception?{department:h.exception.department,note:h.exception.note,at:h.exception.at}:null,executionEnabled:false}:null,
-      collectionVerification:tp89CollectionView(got,req),checks:checks.concat([{label:'Existing original collection independently matched (required for Accounts sign-off)',ok:tx.collectionReconciled===true}],h?[{label:'Original draft amount, parties and collection reference unchanged',ok:tp81Hash(f)===h.factsHash}]:[]),supported:tp88Supported(got),writeEnabled:tp81Enabled(),allowed:tp81Options(got,req),revision:tp81Revision(got)};
+      executionReview:tp90View(got,req),collectionVerification:tp89CollectionView(got,req),checks:checks.concat([{label:'Existing original collection independently matched (required for Accounts sign-off)',ok:tx.collectionReconciled===true}],h?[{label:'Original draft amount, parties and collection reference unchanged',ok:tp81Hash(f)===h.factsHash}]:[]),supported:tp88Supported(got),writeEnabled:tp81Enabled(),allowed:tp81Options(got,req),revision:tp81Revision(got)};
   }
   function tp81Staff(req,res,next){return tp79Current(req,res,()=>tp81Departments.includes(req.tp79Staff.department)?next():res.status(403).json({error:'Admin, Finance or Accounts only.'}));}
   app.get('/api/tp81/staff-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.81',storage:dbEnabled()?'postgres':'unavailable',paymentMode:PAYMENTS_MODE,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),decisionExecution:false,actualInstructionCreation:false});});
   app.get('/api/tp81/staff/handoffs',tp81Staff,tp80Guarded(async(req,res)=>{
     const rows=issueCaseList().flatMap(c=>{const got=tp80Get(c.caseId),d=tp81Decision(got);if(!d)return [];const h=tp81Draft(got);return [{caseId:c.caseId,txId:c.txId,outcome:d.outcome,status:got.state.tp80.status,draftId:h?.id||null,amount:tp81Facts(got.tx).amount,currency:tp81Facts(got.tx).currency,decidedAt:d.at,financeAssigned:tp79Masked(h?.finance?.byPhone),accountsAssigned:tp79Masked(h?.accounts?.byPhone),execution:'disabled'}];});
-    res.json({rows:rows.slice(0,500),total:rows.length,writeEnabled:tp81Enabled(),note:'Drafts and pre-execution reviews only. Nothing is sent to a payment partner. Adjusted/multi-collection cases and rejection remain in manual review; exact approved service splits can be reviewed.'});
+    res.json({rows:rows.slice(0,500),total:rows.length,writeEnabled:tp81Enabled(),note:'Review actions send no money. Separately authorized MTN sandbox test transfers are available in the Execution tab for eligible exact service splits; no live settlement or closure.'});
   }));
   app.get('/api/tp81/staff/handoff/:id',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);if(!tp81Decision(got))tp80Error(404,'No current recorded decision.');res.json(tp81View(got,req));}));
   app.post('/api/tp89/staff/handoff/:id/check-collection',tp81Staff,tp80Guarded(async(req,res)=>res.json(await tp89CheckOriginal(tp80Get(req.params.id),req,req.body||{}))));
   app.post('/api/tp89/staff/handoff/:id/record-collection',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);await tp89RecordOriginal(got,req,req.body||{});return res.json(tp81View(tp80Get(req.params.id),req));}));
+  app.post('/api/tp90/staff/handoff/:id/execution/action',tp81Staff,tp80Guarded(async(req,res)=>{const got=tp80Get(req.params.id);await tp90Action(got,req,req.body||{});res.json(tp81View(tp80Get(req.params.id),req));}));
   app.post('/api/tp81/staff/handoff/:id/action',tp81Staff,tp80Guarded(async(req,res)=>{
     const got=tp80Get(req.params.id);const plan=tp81Plan(got,req,req.body||{});
     await tp80Lock(got,()=>tp80Commit(got.tx,got.state,plan,req));
