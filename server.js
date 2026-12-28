@@ -4690,7 +4690,7 @@ app.get("/api/transactions", requireAuth, async (req, res) => {
   // Public buyers/sellers still only see their own transactions.
   if (req.user.role !== "admin" && !isInternalStaffRole(req.user.role)) {
     view = transactions.filter(
-      (t) => (t.fromPhone === req.user.phone || t.toPhone === req.user.phone) && !tpArchivedForUser(t, req.user.phone)
+      (t) => (tp921SameParty(t.fromPhone,req.user.phone) || tp921SameParty(t.toPhone,req.user.phone)) && !tpArchivedForUser(t, req.user.phone)
     );
   }
 
@@ -5177,7 +5177,7 @@ app.get("/api/requests", requireAuth, (req, res) => {
 // Personal Archive: canonical records are retained; only panel visibility changes.
 app.get("/api/archive", requireAuth, (req, res) => {
   const phone = String(req.user.phone || '');
-  const archivedTransactions = transactions.filter((tx) => (String(tx.fromPhone) === phone || String(tx.toPhone) === phone) && tpArchivedForUser(tx, phone));
+  const archivedTransactions = transactions.filter((tx) => (tp921SameParty(tx.fromPhone,phone) || tp921SameParty(tx.toPhone,phone)) && tpArchivedForUser(tx, phone));
   const archivedRequests = requests.filter((rq) => (tpRequestPhoneMatches(rq.fromPhone, phone) || tpRequestPhoneMatches(rq.toPhone, phone)) && tpArchivedForUser(rq, phone));
   const archivedItems = items.filter((it) => String(it.sellerPhone || '') === phone && !!it.archivedAt);
   res.json({ ok:true, transactions: archivedTransactions.filter(t=>tp76Visible(req,t)).map(t=>tp91ProjectTransaction(req,t)), requests: archivedRequests.filter(r=>tp76Visible(req,r)), items: archivedItems.filter(i=>tp76Visible(req,i,'item')) });
@@ -6278,7 +6278,7 @@ app.use((err, req, res, next) => {
         return !!otherBusiness && otherBusiness === normalBusiness;
       }).map(other => ({ phone:other.phone, role:other.role })) : [];
       const userTransactions = issuesTxs().filter(tx => [tx.fromPhone,tx.buyerPhone,tx.toPhone,tx.sellerPhone].some(phone => tpAuthLocalPhone(phone) === tpAuthLocalPhone(u.phone)));
-      const openCaseCount = userTransactions.filter(tx => !!tx.disputeActive || String(tx.status || '').toLowerCase() === 'disputed').length;
+      const openCaseCount = tp882AccountCount(u.phone); // TP92.1: same verified restriction count as the commercial consoles.
       return ({
       id: u.id,
       phone: u.phone,
@@ -8613,8 +8613,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   }
   app.get('/api/tp88/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res)));
   app.get('/api/tp89/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res,true)));
-  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.92',goodsSplitReview:true,goodsSandboxExecutionEnabled:tp92GoodsEnabled(),financialExceptionReview:true,recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
-  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.92',goodsSplitReview:true,goodsSandboxExecutionEnabled:tp92GoodsEnabled(),financialExceptionReview:true,recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.92.1',verifiedCaseOwnership:true,maxPendingCases:tp921MaxPendingCases(),accountRestrictionThreshold:tp921MaxPendingCases()+1,goodsSplitReview:true,goodsSandboxExecutionEnabled:tp92GoodsEnabled(),financialExceptionReview:true,recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.92.1',verifiedCaseOwnership:true,maxPendingCases:tp921MaxPendingCases(),accountRestrictionThreshold:tp921MaxPendingCases()+1,goodsSplitReview:true,goodsSandboxExecutionEnabled:tp92GoodsEnabled(),financialExceptionReview:true,recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
   app.get('/api/tp82/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.82',caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),privateEvidence:dbEnabled(),videos:await tp82VideoReady(),decisionExecution:false,maxFilesPerParty:TP82_MAX_FILES,maxFileBytes:TP82_FILE_BYTES,maxResponseBytes:TP82_TOTAL_BYTES});});
 
 
@@ -9147,16 +9147,69 @@ function tp882CaseOpen(tx,store,recovery,retired=null){
   return !!(recovery?.(cid)||tx.disputeActive||n(tx.status)==='disputed'||managed&&!['resolved','closed','completed'].includes(n(w.status))||pending||legacyPending);
 }
 globalThis.__tp912CaseOpen=tx=>tp882CaseOpen(tx,globalThis.__tpIssueCaseStore,globalThis.__tp881CaseRecoveryReason,globalThis.__tp911Retired);
-function tp882AccountCount(phone,deps=null){
-  const e=deps||{txs:transactions,store:globalThis.__tpIssueCaseStore,recovery:globalThis.__tp881CaseRecoveryReason,same:tp75SameAccount,retired:globalThis.__tp911Retired};
-  return new Set(e.txs.filter(t=>(e.same(phone,t.fromPhone)||e.same(phone,t.toPhone))&&tp882CaseOpen(t,e.store,e.recovery,e.retired)).map(t=>String(t.id))).size;
+// TP92.1: a master account has ONE registered phone. Never inherit cases
+// from a different phone merely because legacy user/master IDs collide.
+function tp921SameParty(a,b){
+  const left=tp75CanonicalPhone(a),right=tp75CanonicalPhone(b);
+  return !!left&&left===right;
 }
+function tp921MaxPendingCases(){
+  // Relax only in demo or verified MTN sandbox; retain the original cap elsewhere.
+  return PAYMENTS_MODE==='demo'||tp911Sandbox()?5:2;
+}
+// Account-wide restriction is separate from transaction-level recovery/holds.
+// Only an identifiable unresolved dispute, not an orphan flag, stale display
+// status or a recovery marker by itself, counts against a person's limit.
+function tp921PendingCase(tx,store,retired=null){
+  if(!tx?.id||retired?.(tx))return '';
+  const d=tx.dispute,n=v=>String(v||'').trim().toLowerCase(),key=typeof d?.id==='string'&&d.id.trim()?d.id.trim():typeof d?.openedAt==='string'&&Number.isFinite(Date.parse(d.openedAt))?d.openedAt:'';
+  if(!d||typeof d!=='object'||Array.isArray(d)||!key)return '';
+  const cid='CASE-'+tx.id,st=store?.get(cid),linked=st&&st.caseId===cid&&String(st.txId)===String(tx.id),w=linked&&st.tp80?.disputeId===key?st.tp80:null;
+  const terminal=new Set(['resolved','closed','completed','refunded','partially_refunded','settled','admin_rejected_claim','admin_rejected_complaint','rejected','cancelled','canceled','historical_test_retired','withdrawn']);
+  const ds=n(d.status);
+  // Closed disputes and verified historical retirements never penalize the account.
+  // Inconsistent closure/recovery records still retain their separate holds.
+  if(d.resolvedAt||terminal.has(ds)||w&&terminal.has(n(w.status)))return '';
+  const pending=new Set(['pending_seller_response','pending_admin_review','seller_disagreed','under_review','open','refund_authorized','in_review','awaiting_counterparty','awaiting_buyer','awaiting_seller','awaiting_both','awaiting_evidence','staff_review','awaiting_admin_decision','awaiting_admin_approval','decision_recorded_pending_resolution','awaiting_finance_execution','refund_executed_pending_reconciliation','awaiting_accounts_review','accounts_review','awaiting_finance_review','finance_review','review_exception','ready_for_execution_review','sandbox_execution_authorized','sandbox_execution_in_progress','sandbox_settlement_verified_pending_closure','sandbox_execution_exception']);
+  const ws=n(w?.status),ls=n(tx.caseReview?.status),cs=linked?n(st.status):'';
+  // A live dispute remains countable even during an independently held recovery.
+  if(tx.disputeActive===true)return ws||ds||'open';
+  if(pending.has(ws))return ws;
+  // Inactive legacy records require corroboration: the transaction is still
+  // disputed or explicitly awaiting financial completion, not just a stale label.
+  const financial=new Set(['refund_authorized','awaiting_finance_execution','refund_executed_pending_reconciliation','awaiting_accounts_review','accounts_review','awaiting_finance_review','finance_review','review_exception','ready_for_execution_review']);
+  if(financial.has(ds)||(pending.has(ds)&&n(tx.status)==='disputed'))return ds;
+  if(!w&&(financial.has(ls)||financial.has(cs)||n(tx.status)==='disputed'&&(pending.has(ls)||pending.has(cs))))return financial.has(ls)||pending.has(ls)?ls:cs;
+  return '';
+}
+function tp921AccountRows(phone,deps=null){
+  const e=deps||{txs:transactions,store:globalThis.__tpIssueCaseStore,same:tp921SameParty,retired:globalThis.__tp911Retired};
+  const rows=new Map();
+  for(const t of e.txs){
+    if(!t?.id||!(e.same(phone,t.fromPhone)||e.same(phone,t.toPhone)))continue;
+    const status=tp921PendingCase(t,e.store,e.retired);
+    if(status&&!rows.has(String(t.id)))rows.set(String(t.id),{tx:t,status});
+  }
+  return [...rows.values()];
+}
+function tp882AccountCount(phone,deps=null){return tp921AccountRows(phone,deps).length;}
 function tp882AccountError(buyer,provider,deps=null){
+  const max=deps?.maxPendingCases??tp921MaxPendingCases();
   const bc=tp882AccountCount(buyer,deps),pc=tp882AccountCount(provider,deps);
-  return bc>=3||pc>=3?'New transactions are restricted while either party has three or more open cases. Resolve outstanding cases before starting another transaction. Existing case review and payment verification remain available.':'';
+  return bc>max||pc>max?'New transactions are restricted while either account has more than '+max+' unresolved cases. Resolve outstanding cases to '+max+' or fewer before starting another transaction. Existing case review and payment verification remain available.':'';
+}
+function tp921AccountStatus(req){
+  const phone=req.user.phone,user=findUserByPhone(phone),activeRole=tp76Role(req);
+  const maxPendingCases=tp921MaxPendingCases(),byRole={buyer:0,seller:0,service_provider:0};
+  const cases=tp921AccountRows(phone).map(({tx,status})=>{
+    const role=tp76OwnRole(user,tx)|| (tp921SameParty(phone,tx.fromPhone)?'buyer':tp76IsService(tx)?'service_provider':'seller');
+    if(Object.hasOwn(byRole,role))byRole[role]++;
+    return {caseId:'CASE-'+tx.id,txId:String(tx.id),role,status:globalThis.__tp881CaseRecoveryReason?.('CASE-'+tx.id)?'recovery_required':status,archived:tpArchivedForUser(tx,phone),title:String(tx.itemSnapshot?.title||tx.itemTitle||tx.title||'Transaction').slice(0,160),canSwitch:!!user&&tp76Enabled()&&tp76CanUse(user,role)};
+  });
+  return {ok:true,policyVersion:'0.92.1',activeRole,pendingCases:cases.length,restricted:cases.length>maxPendingCases,threshold:maxPendingCases+1,maxPendingCases,byRole,cases};
 }
 function tp882Policy(buyer,provider,candidates,requested='',deps=null){
-  const env=deps||{txs:transactions,bookings:globalThis.__tp65ClassicEngine?.bookings||[],streams:globalThis.__tp65ClassicEngine?.streams||[],store:globalThis.__tpIssueCaseStore,same:tp75SameAccount,recovery:globalThis.__tp881CaseRecoveryReason,retired:globalThis.__tp911Retired};
+  const env=deps||{txs:transactions,bookings:globalThis.__tp65ClassicEngine?.bookings||[],streams:globalThis.__tp65ClassicEngine?.streams||[],store:globalThis.__tpIssueCaseStore,same:tp921SameParty,recovery:globalThis.__tp881CaseRecoveryReason,retired:globalThis.__tp911Retired};
   const normalize=v=>String(v||'').toLowerCase(),id=v=>String(v||'');
   const conflicts=[],blocked=new Set(),staffKeys=new Set();let unknown=false;
   for(const tx of env.txs){
@@ -9203,8 +9256,8 @@ function tp882View(b){
   return {status:p.denied?'blocked':approved?'approved':String(b.status)==='pending'?'awaiting_coordinator':'approval_required',revision:p.revision,eligibleStreamIds:p.eligibleIds,blockedStreamIds:p.blockedIds,caseStreams:[...new Set(p.conflicts.map(c=>c.streamName))],caseCount:p.conflicts.length,message:approved?'Coordinator approved this alternative stream. The original case remains open.':p.message};
 }
 
-app.get('/api/tp882/account-status',requireAuth,(req,res)=>{res.set('Cache-Control','private, no-store');const pendingCases=tp882AccountCount(req.user.phone);res.json({ok:true,pendingCases,restricted:pendingCases>=3,threshold:3});});
-app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:dbEnabled()&&globalThis.__tp65ClassicEngine?.isLoaded()===true,version:'0.88.2',streamDisputeGate:true,coordinatorApproval:true,accountCaseLimit:3,paymentExecutionChanged:false});});
+app.get('/api/tp882/account-status',requireAuth,(req,res)=>{res.set('Cache-Control','private, no-store');res.json(tp921AccountStatus(req));});
+app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:dbEnabled()&&globalThis.__tp65ClassicEngine?.isLoaded()===true,version:'0.92.1',streamDisputeGate:true,coordinatorApproval:true,accountCaseLimit:tp921MaxPendingCases()+1,maxPendingCases:tp921MaxPendingCases(),verifiedCaseOwnership:true,paymentExecutionChanged:false});});
 
 (function TP_SERVICE_ENGINE_V2(){
   if (globalThis.__tpServiceEngineV2Loaded) return;
