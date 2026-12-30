@@ -1326,6 +1326,13 @@ async function dbEnsureSchema() {
       read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (account_id, notification_id)
     );
+    CREATE TABLE IF NOT EXISTS tutopay_tp923_attention_claims (
+      work_key TEXT PRIMARY KEY,
+      department TEXT NOT NULL,
+      staff_phone TEXT NOT NULL,
+      claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS tp923_attention_department_idx ON tutopay_tp923_attention_claims(department);
     CREATE TABLE IF NOT EXISTS tutopay_tp922_complaints (
       id TEXT PRIMARY KEY,
       tx_id TEXT NOT NULL,
@@ -8716,8 +8723,8 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   }
   app.get('/api/tp88/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res)));
   app.get('/api/tp89/staff/case/:id/request/:requestId/preview/:docId',tp80Staff,tp80Guarded(async(req,res)=>tp88Preview(tp80Get(req.params.id),req.params.requestId,req.params.docId,req,res,true)));
-  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.92.2',intentBasedIssues:true,conductComplaints:true,persistentEvidenceAlerts:true,verifiedCaseOwnership:true,maxPendingCases:tp921MaxPendingCases(),accountRestrictionThreshold:tp921MaxPendingCases()+1,goodsSplitReview:true,goodsSandboxExecutionEnabled:tp92GoodsEnabled(),financialExceptionReview:true,recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
-  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.92.2',intentBasedIssues:true,conductComplaints:true,persistentEvidenceAlerts:true,verifiedCaseOwnership:true,maxPendingCases:tp921MaxPendingCases(),accountRestrictionThreshold:tp921MaxPendingCases()+1,goodsSplitReview:true,goodsSandboxExecutionEnabled:tp92GoodsEnabled(),financialExceptionReview:true,recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.92.3',departmentAttention:true,intentBasedIssues:true,conductComplaints:true,persistentEvidenceAlerts:true,verifiedCaseOwnership:true,maxPendingCases:tp921MaxPendingCases(),accountRestrictionThreshold:tp921MaxPendingCases()+1,goodsSplitReview:true,goodsSandboxExecutionEnabled:tp92GoodsEnabled(),financialExceptionReview:true,recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),privateEvidence:dbEnabled(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
+  app.get('/api/tp88/staff/health',tp79Current,async(req,res)=>{res.json({version:'0.92.3',departmentAttention:true,intentBasedIssues:true,conductComplaints:true,persistentEvidenceAlerts:true,verifiedCaseOwnership:true,maxPendingCases:tp921MaxPendingCases(),accountRestrictionThreshold:tp921MaxPendingCases()+1,goodsSplitReview:true,goodsSandboxExecutionEnabled:tp92GoodsEnabled(),financialExceptionReview:true,recordsHistory:true,retiredArchive:true,recoveryRetirementEnabled:tp911Sandbox(),recoveryActive:tp911Counts().active,recoveryRetired:tp911Counts().retired,sandboxClosureEnabled:tp90Enabled(),sandboxExecutionEnabled:tp90Enabled(),collectionVerification:true,compatibleEvidencePreview:true,streamDisputeGate:true,caseStoreRestored:globalThis.__tp881CaseStoreHealth?.().restored===true,caseRecoveryRequired:globalThis.__tp881CaseStoreHealth?.().recoveryRequired===true,caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),videos:await tp82VideoReady(),staffEvidencePreview:true,pdfPreview:await tp88PdfReady(),serviceSplitReview:true,decisionExecution:false});});
   app.get('/api/tp82/staff-health',async(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:tp79Enabled(),version:'0.82',caseWrites:tp80Enabled(),handoffWrites:tp81Enabled(),privateEvidence:dbEnabled(),videos:await tp82VideoReady(),decisionExecution:false,maxFilesPerParty:TP82_MAX_FILES,maxFileBytes:TP82_FILE_BYTES,maxResponseBytes:TP82_TOTAL_BYTES});});
 
 
@@ -9236,6 +9243,149 @@ app.post('/api/issues/cases/:caseId/actions', requireAuth, requireIssuesDesk, as
   }));
 
 
+  // TP923: department work routing, not a new approval or execution authority.
+  function tp923CaseWork(tx,st){
+    if(!tx||!st||tx.sandboxSettlement91||tp911Retired(tx,st)||tp881Blocked(tx,st)||!tp80Open(tx))return null;
+    const s=tp80Managed(tx,st)?st.tp80:null,got={tx,state:st,c:{caseId:st.caseId}},d=tp81Decision(got),h=tp81Draft(got);
+    const build=(department,page,stage,owner,generation,tab='actions',tracking=false)=>({department,page,stage,owner,generation,tab,tracking});
+    if(h?.closure91||['closed','historical_test_retired','resolved','completed'].includes(s?.status||st.status))return null;
+    if(d){
+      if(!h)return build('admin','decisions',tp88Supported(got)?'Prepare settlement proposal':'Return unsupported decision for review',d.byPhone,d.at);
+      const gen=h.id||d.at;
+      if(h.status==='review_exception')return build('admin','decisions','Resolve review exception',d.byPhone,h.exception?.at||gen);
+      if(['awaiting_finance_review','finance_review'].includes(h.status))return build('finance','decisions','Review settlement proposal',h.finance?.byPhone,gen);
+      if(['awaiting_accounts_review','accounts_review'].includes(h.status))return build('accounts','decisions','Verify original collection and sign off',h.accounts?.byPhone,gen);
+      if(h.status==='ready_for_execution_review')return build('admin','decisions','Review sandbox execution authorization',d.byPhone,gen,'execution');
+      if(h.status==='sandbox_settlement_verified_pending_closure')return build('admin','decisions',tp91Block(got)?'Investigate closure blocker':'Finalize verified sandbox settlement',d.byPhone,gen,'execution');
+      if(['sandbox_execution_authorized','sandbox_execution_in_progress'].includes(h.status)){
+        const leg=h.execution90?.legs?.find(x=>x.state!=='verified');
+        if(!leg||tp90Block(got))return build('admin','decisions','Investigate execution blocker',d.byPhone,gen,'execution');
+        if(leg.state==='successful')return build('accounts','decisions','Independently verify '+leg.party+' transfer',h.accounts?.byPhone,gen,'execution');
+        if(['authorized','submitting','submitted','unknown','pending','failed','mismatch'].includes(leg.state))return build('finance','decisions',(leg.state==='authorized'?'Submit authorized ':'Check existing ')+leg.party+' test transfer',h.finance?.byPhone,gen,'execution');
+        return build('admin','decisions','Investigate transfer state',d.byPhone,gen,'execution');
+      }
+      return null;
+    }
+    if(s?.status==='awaiting_admin_approval'||(!s&&tp82LegacyRecommendation(tx,st))){
+      const r=s?.recommendation||st.recommendation||tx.caseReview?.recommendation;
+      return build('admin','approvals','Review Risk recommendation',null,JSON.stringify(r||st.updatedAt),'actions',true);
+    }
+    if(!s&&(tp80LegacyPending(tx,st)||['awaiting_admin_approval','awaiting_admin_decision'].includes(st.status))){
+      if(st.pendingAdminApproval||['awaiting_admin_approval','awaiting_admin_decision'].includes(st.status)||tx.caseReview?.status==='awaiting_admin_decision')return build('admin','approvals','Investigate incomplete approval record',null,st.updatedAt,'actions',true);
+      return null; // Legacy financial or waiting-evidence stages have no new Risk claim.
+    }
+    if(s?.claim?.duringService&&tp83Pending(s)&&Date.parse(s.claim.counterDueAt)>Date.now())return null;
+    const waiting=(s?.requests||[]).some(r=>r.status==='open'&&Date.parse(r.dueAt)>Date.now())||tp922Waiting(tx,st)||tp83Pending(s)&&Date.parse(s.claim.counterDueAt)>Date.now();
+    const expired=(s?.requests||[]).some(r=>r.status==='open'&&Date.parse(r.dueAt)<=Date.now())||tp83Pending(s)&&Date.parse(s.claim.counterDueAt)<=Date.now();
+    return build('risk','cases',expired?'Review expired response window':waiting?'Review case · awaiting response':'Investigate case and submit recommendation',st.assignedTo,tx.dispute?.id||tx.dispute?.openedAt);
+  }
+  async function tp923Collect(req,db=_pgPool){
+    const role=req.tp79Staff.department,rows=[],seen=new Set(),txById=new Map(transactions.map(t=>[String(t.id),t]));
+    const add=(work,id,meta={})=>{
+      if(!work||work.department!==role||!id)return;
+      const recordId=String(id),dedupe=work.page+'|'+recordId;if(seen.has(dedupe))return;seen.add(dedupe);
+      const key=tp81Hash(['tp923',role,work.page,recordId,work.generation||'initial']);
+      rows.push({key,page:work.page,recordId,stage:work.stage,tab:work.tab||null,owner:work.owner||null,tracking:!!work.tracking,priority:meta.priority||null,dueAt:meta.dueAt||null});
+    };
+    const tracking=(department,page,stage,owner,generation)=>({department,page,stage,owner,generation,tracking:!owner});
+    const blockedTx=new Set(),legacyExcluded=new Set();
+    for(const tx of transactions){
+      const caseId='CASE-'+tx.id,st=issueCaseStore.get(caseId);
+      const quarantine=!!(tx.sandboxSettlement91||tp881Blocked(tx,st)||tp911Retired(tx,st));
+      if(tx.disputeActive||quarantine)blockedTx.add(String(tx.id));
+      if(quarantine||st&&tp80Managed(tx,st)&&tx.disputeActive)legacyExcluded.add(String(tx.id));
+      const state=st||{caseId,status:'new'};
+      if(st||tp80Open(tx))add(tp923CaseWork(tx,state),caseId,{priority:state.priority,dueAt:state.slaDeadlineAt});
+    }
+    if(role==='admin'){
+      for(const [id,reason] of tp881Recovery){
+        const tx=txById.get(String(id).replace(/^CASE-/,'')),st=issueCaseStore.get(id);
+        if(tx&&tp911Retired(tx,st))continue;
+        add(tracking('admin','recovery','Investigate incomplete case records',null,reason),id,{priority:st?.priority||'high'});
+      }
+    }
+    if(role==='admin'||role==='finance'){
+      for(const a of financialActions){
+        if(!a.actionId||a.type==='collection'||!txById.has(String(a.txId))||legacyExcluded.has(String(a.txId)))continue;
+        if(a.status==='awaiting_admin_clarification')add(tracking('admin','finance','Review instruction clarification',null,a.clarificationRequest?.id||a.updatedAt),a.actionId,{priority:a.priority});
+        else if(['authorized','assigned','validated','processing','on_hold','failed'].includes(a.status))add(tracking('finance','finance','Review stored financial instruction · '+a.status,a.assignedTo,a.createdAt),a.actionId,{priority:a.priority});
+      }
+    }
+    if(role==='accounts'){
+      const refunds=new Set(financialActions.filter(a=>['refund','partial_refund','reversal'].includes(a.type)&&a.status==='awaiting_reconciliation').map(a=>String(a.txId)));
+      for(const tx of transactions){
+        if(legacyExcluded.has(String(tx.id)))continue;
+        const w=tx.reconciliationWork,exception=(w?.exceptions||[]).some(e=>e.status!=='resolved');
+        const collection=!tx.disputeActive&&tx.paymentStatus==='paid'&&!!tx.paymentRef&&!tx.collectionReconciled;
+        const payout=['success','successful','completed'].includes(String(tx.disbursement?.status||'').toLowerCase())&&!tx.payoutReconciled;
+        const refund=(refunds.has(String(tx.id))||['success','successful','completed'].includes(String(tx.refundExecution?.status||'').toLowerCase()))&&!tx.refundReconciled;
+        if(exception||collection||payout||refund)add(tracking('accounts','reconciliation',exception?'Review reconciliation exception':'Match '+[collection?'collection':null,payout?'payout':null,refund?'refund':null].filter(Boolean).join(' / '),w?.assignedTo,[exception,collection,payout,refund].join('|')),tx.id,{priority:exception?'high':null});
+      }
+    }
+    if(['risk','accounts'].includes(role)){
+      const engine=globalThis.__tp65ClassicEngine;
+      if(engine?.isLoaded?.()){
+        const terminal=new Set(['completed','case_resolved','cancelled','canceled','refunded','released']);
+        for(const b of engine.bookings||[]){
+          const o=b.overrun70;if(!o||terminal.has(String(b.status))||!(['service_stale','service_resolution_review'].includes(String(b.status))||o.settlementReviewRequired))continue;
+          if(b.transactionId&&blockedTx.has(String(b.transactionId)))continue;
+          const target=o.settlementReviewRequired||b.servicePaymentReviewRequired||b.paymentVerificationRequired?'accounts':'risk';
+          add(tracking(target,'serviceReview',target==='accounts'?'Review adjusted service settlement':'Review stale service',null,o.reviewDueAt||o.staleAt||b.createdAt),b.id,{dueAt:o.reviewDueAt||o.resolveBy});
+        }
+      }
+    }
+    if(role==='admin'||role==='compliance'){
+      for(const u of users.filter(tp75PublicAccount)){
+        const r=[u.complianceRecommendation,u.complianceSanctionRecommendation].find(x=>x?.status==='awaiting_admin_decision');
+        if(r)add(tracking('admin','accounts','Review compliance recommendation',null,r.at),u.id);
+        else if(['pending','submitted','under_review'].includes(u.kycStatus))add(tracking('compliance','accounts','Review pending identity verification',u.complianceWork?.assignedTo,u.kycSubmittedAt||u.createdAt),u.id);
+      }
+      if(role==='compliance')for(const i of globalThis.__tpComplianceIncidents||[]){
+        if(!['open','investigating','pending','under_review','escalated'].includes(String(i.status||'open').toLowerCase()))continue;
+        add(tracking('compliance','incidents','Review compliance incident',i.complianceWork?.assignedTo||i.assignedTo,i.createdAt||i.ts),i.id,{priority:i.severity,dueAt:i.dueAt});
+      }
+    }
+    if(role==='admin'){
+      const q=await db.query("SELECT id,data FROM tutopay_tp922_complaints WHERE data->>'status' IN ('awaiting_response','responded')");
+      for(const {id,data:d} of q.rows){
+        const due=Date.parse(d.createdAt)+48*3600000;if(!d.response&&(!Number.isFinite(due)||due>Date.now()))continue;
+        add(tracking('admin','conduct','Review conduct complaint and statements',null,d.createdAt),id,{dueAt:Number.isFinite(due)?new Date(due).toISOString():null});
+      }
+    }
+    return rows;
+  }
+  function tp923Summarize(rows,claims,req){
+    const rank={critical:4,high:3,medium:2,low:1},counts={};
+    const result=rows.map(({owner,tracking,...r})=>{
+      const stored=tracking?claims.get(r.key):null,p=owner||stored?.staff_phone;
+      // Only an active staff member in the department is a valid tracking owner.
+      const active=p&&users.some(u=>!u.disabled&&tp79Role(u.role)===req.tp79Staff.department&&tp80Same(u.phone,p));
+      const assigned=!!p, mine=assigned&&tp80Same(p,req.user.phone),orphaned=assigned&&!active;
+      const c=counts[r.page]||(counts[r.page]={red:0,amber:0});c[assigned?'amber':'red']++;
+      return {...r,assigned,mine,owner:assigned?tp79Masked(p):null,orphaned,tracking,canClaim:tracking&&!assigned,canRelease:tracking&&mine};
+    }).sort((a,b)=>Number(a.assigned)-Number(b.assigned)||(rank[b.priority]||0)-(rank[a.priority]||0)||(Date.parse(a.dueAt)||Infinity)-(Date.parse(b.dueAt)||Infinity)||a.recordId.localeCompare(b.recordId));
+    counts.tasks=result.reduce((c,r)=>(c[r.assigned?'amber':'red']++,c),{red:0,amber:0});
+    return {version:'0.92.3',department:req.tp79Staff.department,generatedAt:nowIso(),counts,rows:result};
+  }
+  app.get('/api/tp923/staff/attention',tp79Current,tp80Guarded(async(req,res)=>{
+    const rows=await tp923Collect(req),keys=rows.filter(r=>r.tracking).map(r=>r.key);
+    const q=await _pgPool.query('SELECT work_key,staff_phone FROM tutopay_tp923_attention_claims WHERE department=$1 AND work_key=ANY($2::text[])',[req.tp79Staff.department,keys]);
+    res.json(tp923Summarize(rows,new Map(q.rows.map(r=>[r.work_key,r])),req));
+  }));
+  app.post('/api/tp923/staff/attention/:key',tp79Current,tp80Guarded(async(req,res)=>{
+    const key=String(req.params.key),action=String(req.body?.action||''),department=req.tp79Staff.department,phone=tp75CanonicalPhone(req.user.phone);
+    if(!/^[0-9a-f]{64}$/.test(key)||!['claim','release'].includes(action)||!phone)tp80Error(400,'Invalid tracking action.');
+    const out=await tp922Write(req,async client=>{
+      const row=(await tp923Collect(req,client)).find(r=>r.key===key&&r.tracking&&!r.owner);
+      if(!row)tp80Error(409,'This work has moved or uses its original workflow assignment. Refresh.');
+      const q=action==='claim'?await client.query('INSERT INTO tutopay_tp923_attention_claims(work_key,department,staff_phone) VALUES($1,$2,$3) ON CONFLICT(work_key) DO NOTHING RETURNING work_key',[key,department,phone]):await client.query('DELETE FROM tutopay_tp923_attention_claims WHERE work_key=$1 AND department=$2 AND staff_phone=$3 RETURNING work_key',[key,department,phone]);
+      if(!q.rowCount)tp80Error(409,'Another officer holds this tracking claim, or it has already been released.');
+      return {out:{ok:true},audit:await tp922Audit(client,req,'tp923_attention_'+action,{key,department,page:row.page,recordId:row.recordId,trackingOnly:true})};
+    });
+    res.json(out);
+  }));
+
+
 })();
 
 /* ===== TutoPay Service Engine v2: streams, schedules, lifecycle and reliability ===== */
@@ -9360,7 +9510,7 @@ function tp882View(b){
 }
 
 app.get('/api/tp882/account-status',requireAuth,(req,res)=>{res.set('Cache-Control','private, no-store');res.json(tp921AccountStatus(req));});
-app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:dbEnabled()&&globalThis.__tp65ClassicEngine?.isLoaded()===true,version:'0.92.2',intentBasedIssues:true,conductComplaints:true,persistentEvidenceAlerts:true,streamDisputeGate:true,coordinatorApproval:true,accountCaseLimit:tp921MaxPendingCases()+1,maxPendingCases:tp921MaxPendingCases(),verifiedCaseOwnership:true,paymentExecutionChanged:false});});
+app.get('/api/tp882/service-health',(req,res)=>{res.set('Cache-Control','no-store');res.json({ok:dbEnabled()&&globalThis.__tp65ClassicEngine?.isLoaded()===true,version:'0.92.3',departmentAttention:true,intentBasedIssues:true,conductComplaints:true,persistentEvidenceAlerts:true,streamDisputeGate:true,coordinatorApproval:true,accountCaseLimit:tp921MaxPendingCases()+1,maxPendingCases:tp921MaxPendingCases(),verifiedCaseOwnership:true,paymentExecutionChanged:false});});
 
 (function TP_SERVICE_ENGINE_V2(){
   if (globalThis.__tpServiceEngineV2Loaded) return;
